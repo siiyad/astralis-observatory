@@ -94,6 +94,18 @@ float ridged(vec3 p) {
 }
 `;
 
+/**
+ * Shared numerical guardrails. Every custom shader gets these helpers so a
+ * zero-length vector, a negative pow() base or an HDR runaway cannot produce
+ * NaN/Inf pixels that UnrealBloomPass would smear across the frame.
+ */
+export const SAFE_MATH = /* glsl */`
+float astSafeDenom(float x) { return max(abs(x), 1e-5); }
+vec3 astNormalize(vec3 v) { return v / max(length(v), 1e-5); }
+vec3 astSafeColor(vec3 c) { return clamp(c, vec3(0.0), vec3(2.5)); }
+float astSafeAlpha(float a) { return clamp(a, 0.0, 1.0); }
+`;
+
 /* ================================================================== *
  *  EARTH — day / night / ocean glint / normal relief / twilight
  * ================================================================== */
