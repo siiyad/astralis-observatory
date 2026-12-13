@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#030508" />
+  <title>ASTRALIS — Observable Universe Observatory</title>
+  <meta name="description" content="A real-time, J2000-ephemeris observatory of the Solar System, the stellar neighbourhood, the Milky Way and the observable cosmic web, with live ISS, space-weather and AI briefings." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' fill='%23030508'/%3E%3Cpath d='M32 8l4.5 18.5L55 32l-18.5 4.5L32 55l-4.5-18.5L9 32l18.5-4.5z' fill='%23e08a3d'/%3E%3C/svg%3E" />
+
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./style.css" />
+
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <canvas id="scene" aria-label="Real-time 3D universe viewport"></canvas>
+  <div id="labels" aria-hidden="true"></div>
+  <div id="vignette" aria-hidden="true"></div>
+  <div id="veil" aria-hidden="true"></div>
+
+  <!-- ───────────────────────────── Top strip ───────────────────────────── -->
+  <header id="topbar">
+    <div class="brand">
+      <svg class="brand__sigil" viewBox="0 0 24 24" aria-hidden="true">
+        <circle cx="12" cy="12" r="7.2" fill="none" stroke="currentColor" stroke-width="1.1" />
+        <circle cx="12" cy="12" r="1.5" fill="currentColor" />
+        <path d="M12 1v4.2M12 18.8V23M1 12h4.2M18.8 12H23" stroke="currentColor" stroke-width="1.1" />
+      </svg>
+      <div class="brand__text">
+        <span class="brand__word">ASTRALIS</span>
+        <span class="brand__tag">OBSERVATORY</span>
+      </div>
+    </div>
+
+    <nav id="scale-switch" aria-label="Cosmic scale">
+      <button class="scale-btn is-active" data-scale="0" aria-pressed="true">
+        <span class="scale-btn__num">01</span><span class="scale-btn__name">SOLAR</span>
+      </button>
+      <button class="scale-btn" data-scale="1" aria-pressed="false">
+        <span class="scale-btn__num">02</span><span class="scale-btn__name">STELLAR</span>
+      </button>
+      <button class="scale-btn" data-scale="2" aria-pressed="false">
+        <span class="scale-btn__num">03</span><span class="scale-btn__name">GALACTIC</span>
+      </button>
+      <button class="scale-btn" data-scale="3" aria-pressed="false">
+        <span class="scale-btn__num">04</span><span class="scale-btn__name">COSMIC</span>
+      </button>
+    </nav>
+
+    <div class="topbar__right">
+      <button id="btn-live" class="bar-btn bar-btn--live" type="button" aria-pressed="false" aria-expanded="false" aria-controls="live-feed" title="Open the live space feed">
+        <span class="live-dot" aria-hidden="true"></span>LIVE
+      </button>
+      <span id="fps-display" class="meter">— FPS</span>
+      <button id="btn-orbit" class="bar-btn" type="button" aria-pressed="false">ORBIT</button>
+      <button id="btn-tour" class="bar-btn" type="button" aria-pressed="false">TOUR</button>
+      <button id="btn-reset" class="bar-btn" type="button">RESET</button>
+      <button id="btn-audio" class="bar-btn" type="button" aria-pressed="false">AUDIO<i class="led"></i></button>
+      <button id="btn-capture" class="bar-btn" type="button" title="Capture a 3840 × 2160 frame">4K</button>
+      <button id="btn-palette" class="bar-btn bar-btn--key" type="button" aria-label="Open command palette">⌘K</button>
+      <button id="btn-help" class="bar-btn" type="button" aria-label="Keyboard shortcuts">?</button>
+    </div>
+  </header>
+
+  <!-- ───────────────────────────── Target inspector ───────────────────────────── -->
+  <aside id="inspector" class="inspector" aria-label="Target inspector">
+    <button id="inspector-chip" class="inspector__chip" type="button">
+      <span class="inspector__chip-bracket" aria-hidden="true">[</span>
+      <span>TARGET: <b id="chip-target">NONE</b></span>
+      <span class="inspector__chip-dot" aria-hidden="true">·</span>
+      <span>OPEN CATALOG</span>
+      <span class="inspector__chip-bracket" aria-hidden="true">]</span>
+    </button>
+
+    <div class="inspector__collapse">
+      <div class="inspector__body">
+        <div class="inspector__card">
+          <div class="inspector__inner">
+            <div class="inspector__head">
+              <span class="eyebrow">TARGET LOCKED</span>
+              <span id="track-state" class="state">FREE</span>
+            </div>
+
+            <h1 id="tel-name" class="target-name">—</h1>
+            <div class="target-meta">
+              <span id="tel-designation" class="target-desig">—</span>
+              <span id="tel-type" class="target-type">—</span>
+            </div>
+
+            <dl class="readout">
+              <div><dt>HELIOCENTRIC</dt><dd id="tel-sun">—</dd></div>
+              <div><dt>GEOCENTRIC</dt><dd id="tel-earth">—</dd></div>
+              <div><dt>LIGHT DELAY</dt><dd id="tel-light">—</dd></div>
+              <div><dt>ORBITAL SPEED</dt><dd id="tel-velocity">—</dd></div>
+              <div><dt>PERIOD</dt><dd id="tel-period">—</dd></div>
+              <div><dt>DIAMETER</dt><dd id="tel-diameter">—</dd></div>
+              <div><dt>CLASS</dt><dd id="tel-class">—</dd></div>
+              <div><dt>VIEW RANGE</dt><dd id="tel-range">—</dd></div>
+            </dl>
+
+            <div class="inspector__actions">
+              <button id="btn-track" class="btn" type="button">[ TRACK ]</button>
+              <button id="btn-measure" class="btn" type="button">[ MEASURE ]</button>
+            </div>
+            <button id="btn-ai-brief" class="btn btn--ai" type="button">LIVE AI BRIEF</button>
+
+            <div id="ai-brief" class="ai-brief" aria-live="polite">
+              <div class="ai-brief__head">
+                <span class="eyebrow">ASTRALIS AI</span>
+                <span id="ai-provider" class="state">STANDBY</span>
+              </div>
+              <p id="ai-text" class="ai-brief__text"></p>
+              <div id="ai-sources" class="sources"></div>
+            </div>
+
+            <div id="measure-panel" class="measure" hidden>
+              <div class="measure__head">
+                <span class="eyebrow">RANGE MEASUREMENT</span>
+                <button id="btn-clear-measure" class="link-btn" type="button">CLEAR</button>
+              </div>
+              <div class="measure__pair">
+                <span id="measure-a">—</span><i>→</i><span id="measure-b">—</span>
+              </div>
+              <div id="measure-value" class="measure__value">—</div>
+              <div id="measure-sub" class="measure__sub">Select two objects to resolve separation.</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- ───────────────────────────── Epoch transport ───────────────────────────── -->
+  <div id="transport" class="transport" role="group" aria-label="Epoch transport">
+    <span class="transport__epoch">
+      <span class="transport__key">EPOCH</span>
+      <strong class="transport__value">J2000</strong>
+    </span>
+    <span class="transport__div" aria-hidden="true"></span>
+    <span class="transport__clock">
+      <span id="utc-clock" class="transport__value">— UTC</span>
+      <span id="time-state" class="transport__state">LIVE</span>
+    </span>
+    <span class="transport__div" aria-hidden="true"></span>
+    <button id="btn-pause" class="transport__btn" type="button" aria-pressed="false">PAUSE</button>
+    <div id="time-rates" class="transport__rates" role="group" aria-label="Simulation time rate">
+      <button type="button" data-rate="0.0000115741" class="is-active">REAL</button>
+      <button type="button" data-rate="1">1D/S</button>
+      <button type="button" data-rate="30">30D/S</button>
+      <button type="button" data-rate="365.25">1Y/S</button>
+    </div>
+    <button id="btn-reverse" class="transport__btn" type="button" aria-pressed="false">REV</button>
+    <button id="btn-now" class="transport__btn" type="button">NOW</button>
+  </div>
+
+  <!-- ───────────────────────────── Status chip ───────────────────────────── -->
+  <footer id="statusbar">
+    <span id="scale-index" class="statusbar__num">01</span>
+    <div class="statusbar__scale-text">
+      <strong id="scale-name">SOLAR SYSTEM</strong>
+      <span id="scale-readout">0.39 — 48.5 AU</span>
+    </div>
+  </footer>
+
+  <!-- ───────────────────────────── Live feed ───────────────────────────── -->
+  <aside id="live-feed" class="feed" aria-label="Live space feed" aria-hidden="true" inert>
+    <div class="feed__head">
+      <div>
+        <span class="eyebrow">LIVE FEED · DEEP SPACE NETWORK</span>
+        <span id="feed-updated" class="feed__stamp">AWAITING SYNC</span>
+      </div>
+      <button id="btn-feed-close" class="feed__close" type="button" aria-label="Close live feed">×</button>
+    </div>
+
+    <div class="feed__body">
+      <section class="feed__block">
+        <div class="feed__label">
+          <span>ISS · LIVE ORBIT</span>
+          <span id="iss-status" class="state">SYNCING</span>
+        </div>
+        <div class="iss-grid">
+          <div><span>LATITUDE</span><strong id="iss-lat">—</strong></div>
+          <div><span>LONGITUDE</span><strong id="iss-lon">—</strong></div>
+          <div><span>ALTITUDE</span><strong id="iss-alt">—</strong></div>
+          <div><span>VELOCITY</span><strong id="iss-vel">—</strong></div>
+        </div>
+        <button id="btn-locate-iss" class="btn btn--wide" type="button">[ LOCATE ISS ON EARTH ]</button>
+      </section>
+
+      <section class="feed__block">
+        <div class="feed__label">
+          <span>SPACE WEATHER · NOAA SWPC</span>
+          <span id="wx-status" class="state">SYNCING</span>
+        </div>
+        <div class="wx"><span>SOLAR WIND</span><strong id="solar-wind">—</strong></div>
+        <div class="wx"><span>PLANETARY Kp</span><strong id="kp-index">—</strong></div>
+        <div class="kp-bar"><i id="kp-bar"></i></div>
+        <p id="wx-note" class="feed__note">DSCOVR/ACE L1 plasma and NOAA planetary-K index.</p>
+      </section>
+
+      <section class="feed__block">
+        <div class="feed__label">
+          <span>COSMIC BRIEFING</span>
+          <span id="feed-provider" class="state">AI</span>
+        </div>
+        <p id="feed-brief" class="brief">Generate a live, grounded briefing for the selected target or the current scale.</p>
+        <button id="btn-feed-brief" class="btn btn--wide" type="button">[ GENERATE LIVE BRIEFING ]</button>
+        <div id="feed-sources" class="sources"></div>
+      </section>
+
+      <section class="feed__block">
+        <div class="feed__label">
+          <span>MISSION NEWS · SPACEFLIGHT NEWS API</span>
+          <span id="news-status" class="state">SYNCING</span>
+        </div>
+        <div id="news-list" class="news">
+          <p class="feed__note">Awaiting headlines.</p>
+        </div>
+      </section>
+
+      <form id="ask-form" class="ask" autocomplete="off">
+        <input id="ask-input" type="text" maxlength="320" spellcheck="false"
+          placeholder="Ask ASTRALIS AI…" aria-label="Ask ASTRALIS AI" />
+        <button type="submit" class="btn">ASK</button>
+      </form>
+      <p class="feed__foot">SECURE PROXY · /api/live-space · KEYS NEVER REACH THE CLIENT</p>
+    </div>
+  </aside>
+
+  <!-- ───────────────────────────── Scale cue ───────────────────────────── -->
+  <div id="scale-flash" class="scale-flash" aria-hidden="true"><span></span></div>
+
+  <!-- ───────────────────────────── Toast ───────────────────────────── -->
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <!-- ───────────────────────────── Command palette ───────────────────────────── -->
+  <div id="palette" class="overlay" hidden>
+    <div class="palette" role="dialog" aria-modal="true" aria-label="Command palette">
+      <div class="palette__search">
+        <span class="palette__glyph">⌘</span>
+        <input id="palette-input" type="text" autocomplete="off" spellcheck="false"
+          placeholder="Search bodies, structures, scales and commands…" aria-label="Command palette search" />
+        <kbd>ESC</kbd>
+      </div>
+      <div id="palette-list" class="palette__list" role="listbox" aria-label="Results"></div>
+      <div class="palette__foot">
+        <span><kbd>↑</kbd><kbd>↓</kbd> NAVIGATE</span>
+        <span><kbd>↵</kbd> EXECUTE</span>
+        <span id="palette-count">—</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- ───────────────────────────── Shortcut sheet ───────────────────────────── -->
+  <div id="help-layer" class="overlay" hidden>
+    <div class="help" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts">
+      <div class="help__head">
+        <div>
+          <span class="eyebrow">INSTRUMENT MANUAL</span>
+          <h2>Navigation &amp; optics</h2>
+        </div>
+        <button id="btn-help-close" class="link-btn" type="button">CLOSE ESC</button>
+      </div>
+      <div class="help__grid">
+        <div><kbd>1</kbd> — <kbd>4</kbd><span>Select cosmic scale</span></div>
+        <div><kbd>DRAG</kbd><span>Orbit / look</span></div>
+        <div><kbd>SCROLL</kbd><span>Zoom / throttle</span></div>
+        <div><kbd>RIGHT DRAG</kbd><span>Pan the focal point</span></div>
+        <div><kbd>F</kbd><span>Toggle free flight</span></div>
+        <div><kbd>W A S D</kbd><span>Fly · <kbd>Q</kbd><kbd>E</kbd> roll</span></div>
+        <div><kbd>SHIFT</kbd><span>Afterburner</span></div>
+        <div><kbd>M</kbd><span>Range measurement</span></div>
+        <div><kbd>T</kbd><span>Auto tour</span></div>
+        <div><kbd>R</kbd><span>Reset camera</span></div>
+        <div><kbd>SPACE</kbd><span>Pause / resume epoch</span></div>
+        <div><kbd>L</kbd><span>Labels · <kbd>O</kbd> orbits</span></div>
+        <div><kbd>G</kbd><span>Polar grid</span></div>
+        <div><kbd>H</kbd><span>Habitable zone</span></div>
+        <div><kbd>C</kbd><span>Capture 4K frame</span></div>
+        <div><kbd>A</kbd><span>Observatory audio</span></div>
+        <div><kbd>V</kbd><span>Live space feed</span></div>
+        <div><kbd>[</kbd><kbd>]</kbd><span>Epoch ± 1 day</span></div>
+        <div><kbd>⌘K</kbd><span>Command palette</span></div>
+        <div><kbd>ESC</kbd><span>Close / clear target</span></div>
+      </div>
+      <p class="help__note">Distances derive from the JPL J2000 Keplerian solution; textures are real planetary imagery cached locally. Live ISS, NOAA space weather and mission headlines arrive through /api/live-space, where Gemini and NVIDIA keys stay server-side. True scale interpolates orbital radii and body diameters to their physical ratios.</p>
+    </div>
+  </div>
+
+  <!-- ───────────────────────────── Boot ───────────────────────────── -->
+  <section id="boot" aria-label="Loading observatory">
+    <div class="boot__grid" aria-hidden="true"></div>
+    <div class="boot__inner">
+      <p class="boot__kicker">OBSERVABLE UNIVERSE OBSERVATORY</p>
+      <h1 class="boot__mark">ASTRALIS</h1>
+      <p class="boot__sub">Four scales · One continuous sky · Live space intelligence</p>
+      <div class="boot__bar"><i id="boot-progress"></i></div>
+      <div class="boot__meta">
+        <span id="boot-status">Initialising WebGL2 context</span>
+        <span id="boot-pct">0%</span>
+      </div>
+      <div class="boot__foot">
+        <span>JPL J2000 EPHEMERIS</span><span>NASA / JPL TEXTURE ARCHIVE</span><span>WEBGL2 · GEMINI / NVIDIA</span>
+      </div>
+    </div>
+  </section>
+
+  <noscript>
+    <div class="noscript">ASTRALIS requires JavaScript and WebGL2. Please enable both to enter the observatory.</div>
+  </noscript>
+
+  <script type="module" src="./main.js"></script>
+</body>
+</html>

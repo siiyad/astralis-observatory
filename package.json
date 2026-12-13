@@ -1,0 +1,15 @@
+{
+  "name": "astralis-observatory",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "description": "ASTRALIS — a living, real-time 3D Solar System, stellar neighbourhood, Milky Way and observable universe observatory with a secure Gemini / NVIDIA live space-intelligence API.",
+  "scripts": {
+    "dev": "node server.js",
+    "start": "node server.js",
+    "check": "node --check api/live-space.js && node --check server.js && node --check ephemeris.js && node --check shaders.js && node --check cosmos-layers.js && node --check cosmos/common.js && node --check cosmos/solar.js && node --check cosmos/stellar.js && node --check cosmos/galactic.js && node --check cosmos/cosmic.js && node --check engine.js && node --check engine/labels.js && node --check engine/camera-rig.js && node --check engine/audio.js && node --check main.js"
+  },
+  "engines": {
+    "node": ">=18.17"
+  }
+}
