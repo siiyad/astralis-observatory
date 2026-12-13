@@ -1,7 +1,7 @@
 /**
  * ASTRALIS — zero-dependency local development server.
  *
- *   node server.js
+ *   node scripts/dev-server.js
  *
  * Serves the static observatory with correct MIME types and mounts
  * ./api/live-space.js on /api/live-space exactly as Vercel does. Reads
@@ -14,7 +14,10 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const ROOT = path.dirname(fileURLToPath(import.meta.url));
+// This file lives in scripts/, but it serves the project root and mounts the
+// root-level api/ directory, so every path below resolves one level up.
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(SCRIPT_DIR, '..');
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || '127.0.0.1';
 

@@ -15,7 +15,7 @@ A living, real-time 3D observatory that spans the Solar System, the stellar neig
 Requires Node.js 18.17 or newer. There are no npm dependencies.
 
 ```powershell
-npm start
+npm run dev
 ```
 
 Open <http://127.0.0.1:3000>. The telemetry feed works with no keys. To enable AI briefings, copy `.env.example` to `.env` and fill in either key:
@@ -30,7 +30,7 @@ With neither key present, AI requests return a clean offline notice instead of f
 
 ## Deploy to Vercel
 
-Import the repository into Vercel. `vercel.json` mounts `api/live-space.js` as a serverless function with a 30-second budget. Add `GEMINI_API_KEY`, `NVIDIA_API_KEY` and optionally `NVIDIA_MODEL` in **Project → Settings → Environment Variables**, then redeploy.
+Import the repository into Vercel. Vercel serves the frontend statically from its CDN and deploys `api/live-space.js` as a serverless function with a 30-second budget. `scripts/dev-server.js` is local-only and is never used as a deployment entrypoint. Add `GEMINI_API_KEY`, `NVIDIA_API_KEY` and optionally `NVIDIA_MODEL` in **Project → Settings → Environment Variables**, then redeploy.
 
 The handler exposes:
 
@@ -57,7 +57,7 @@ ephemeris.js          J2000 Keplerian elements and catalogue
 cosmos/               solar, stellar, galactic and cosmic-web layers
 engine/               labels, camera rig and procedural audio
 api/live-space.js     Vercel serverless handler
-server.js             zero-dependency local server and API bridge
+scripts/dev-server.js zero-dependency local server and API bridge
 textures/             cached planetary and sky imagery
 ```
 
