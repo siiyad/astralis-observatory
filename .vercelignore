@@ -1,0 +1,5 @@
+# Local reference mockups and prototype archives are not part of the app.
+docs/
+_archive-cosmos-3d/
+_archive-cyber-core/
+.vercel/
