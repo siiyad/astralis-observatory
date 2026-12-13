@@ -15,45 +15,45 @@ import * as THREE from 'three';
 
 const MANIFEST = {
   'earth-day': {
-    file: '8k_earth_daymap.jpg', hi: null, w: 8192, key: true, srgb: true,
+    file: '4k_earth_daymap.jpg', w: 4096, key: true, srgb: true,
     placeholder: '#194b73'
   },
   'earth-night': {
-    file: '8k_earth_nightmap.jpg', w: 8192, key: true, srgb: true,
+    file: '4k_earth_nightmap.jpg', w: 4096, key: true, srgb: true,
     placeholder: '#06090d'
   },
   'earth-clouds': {
-    file: '8k_earth_clouds.jpg', w: 8192, key: true, srgb: true,
+    file: '4k_earth_clouds.jpg', w: 4096, key: true, srgb: true,
     // Black placeholder means zero cloud alpha until the real map arrives;
     // a white placeholder would wrap the planet in a featureless veil.
     placeholder: '#000000'
   },
   'earth-normal': {
-    file: 'earth_normal_2048.jpg', w: 2048, srgb: false, placeholder: '#8080ff'
+    file: 'earth_normal_2048.jpg', w: 2048, key: true, srgb: false, placeholder: '#8080ff'
   },
   'earth-specular': {
-    file: 'earth_specular_2048.jpg', w: 2048, srgb: false, placeholder: '#ffffff'
+    file: 'earth_specular_2048.jpg', w: 2048, key: true, srgb: false, placeholder: '#ffffff'
   },
   sun: {
-    file: '8k_sun.jpg', w: 8192, key: true, srgb: true, placeholder: '#ff9a3c'
+    file: '8k_sun.jpg', w: 4096, key: true, srgb: true, placeholder: '#ff9a3c'
   },
   skybox: {
-    file: '4k_stars_milky_way.jpg', hi: '8k_stars_milky_way.jpg', w: 4096, key: true,
+    file: '4k_stars_milky_way.jpg', w: 4096, key: true,
     srgb: true, background: true, placeholder: '#02040a'
   },
   mercury: { file: '4k_mercury.jpg', w: 4096, srgb: true, placeholder: '#8c8781' },
   venus: { file: '4k_venus_atmosphere.jpg', w: 4096, srgb: true, placeholder: '#c9a875' },
   mars: { file: '4k_mars.jpg', w: 4096, srgb: true, placeholder: '#9c5a35' },
-  jupiter: { file: '8k_jupiter.jpg', w: 8192, key: false, srgb: true, placeholder: '#b59271' },
+  jupiter: { file: '8k_jupiter.jpg', w: 4096, key: false, srgb: true, placeholder: '#b59271' },
   saturn: {
-    file: '8k_saturn.jpg', w: 8192, key: true, srgb: true, placeholder: '#c7b083'
+    file: '8k_saturn.jpg', w: 4096, key: true, srgb: true, placeholder: '#c7b083'
   },
   'saturn-ring': {
-    file: '8k_saturn_ring_alpha.png', w: 2048, srgb: true, placeholder: '#c7b083'
+    file: '8k_saturn_ring_alpha.png', w: 8192, key: true, srgb: true, placeholder: '#c7b083'
   },
   uranus: { file: '2k_uranus.jpg', w: 2048, srgb: true, placeholder: '#8fc7ce' },
   neptune: { file: '2k_neptune.jpg', w: 2048, srgb: true, placeholder: '#3f5fae' },
-  moon: { file: '8k_moon.jpg', w: 8192, key: true, srgb: true, placeholder: '#a9a59b' }
+  moon: { file: '4k_moon.jpg', w: 4096, key: true, srgb: true, placeholder: '#a9a59b' }
 };
 
 const TOTAL_TEXTURES = Object.keys(MANIFEST).length;
@@ -174,15 +174,35 @@ export class TextureManager {
   }
 
   maxWidthFor(name) {
-    const entry = MANIFEST[normalizeName(name)];
+    const key = normalizeName(name);
+    const entry = MANIFEST[key];
     if (!entry) return this.tier.textureMax;
-    const cap = entry.key ? this.tier.keyTextureMax : this.tier.textureMax;
-    return Math.min(cap, entry.w || cap);
+
+    let cap = entry.key ? this.tier.keyTextureMax : this.tier.textureMax;
+    if (entry.key && this.tier.id !== 'LOW') {
+      // Keep one hero Earth map at 4K; the rest of the key set stays at 2K.
+      // This removes the wall of 4K allocations that can make ANGLE drop a
+      // context on laptops, while keeping the planet's close-up crisp.
+      const hero = key === 'earth-day'
+        || (key === 'skybox' && this.tier.id === 'ULTRA');
+      if (!hero) cap = Math.min(cap, 2048);
+    }
+
+    let target = Math.min(cap, entry.w || cap);
+
+    // The decoded-memory ceiling is the last line of defence. Core maps load
+    // first, so an outer world absorbs a downscale instead of Earth or the
+    // skybox. The estimate assumes a 2:1 equirectangular map.
+    const budget = (this.tier.textureBudget || 160) * 1048576;
+    const estimate = (width) => width * Math.ceil(width / 2) * 4;
+    while (target > 512 && this.bytesApprox + estimate(target) > budget) {
+      target = Math.max(512, Math.floor(target / 2));
+    }
+    return target;
   }
 
   sourceFor(name) {
-    const entry = MANIFEST[normalizeName(name)];
-    return entry.hi && this.tier.keyTextureMax >= 4096 ? entry.hi : entry.file;
+    return MANIFEST[normalizeName(name)].file;
   }
 
   load(name) {
@@ -291,6 +311,7 @@ export class TextureManager {
       loaded: this.loadedNames.length,
       total: Object.keys(MANIFEST).length,
       mb: Math.round(this.bytesApprox / 1048576),
+      budgetMb: this.tier.textureBudget || 0,
       failed: [...this.failed]
     };
   }

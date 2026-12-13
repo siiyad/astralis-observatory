@@ -39,14 +39,15 @@ export const TIERS = {
     starfield: false,
     composerScale: 0.5,
     glowSprites: true,
-    maxPixelRatio: 1.0
+    maxPixelRatio: 1.0,
+    textureBudget: 48
   },
   MED: {
     id: 'MED',
     label: 'Medium',
-    blurb: 'Standard laptops · 2K textures, soft bloom, 50% density',
+    blurb: 'Standard laptops · 2K key textures, soft bloom, 50% density',
     pixelRatio: 1.25,
-    textureMax: 2048,
+    textureMax: 1024,
     keyTextureMax: 2048,
     anisotropy: 4,
     sphereWidth: 64,
@@ -60,33 +61,35 @@ export const TIERS = {
     starfield: true,
     composerScale: 0.6,
     glowSprites: true,
-    maxPixelRatio: 1.25
+    maxPixelRatio: 1.25,
+    textureBudget: 80
   },
   HIGH: {
     id: 'HIGH',
     label: 'High',
-    blurb: 'Dedicated GPU · 4K key textures, full bloom, 100% density',
+    blurb: 'Dedicated GPU · 4K Earth, 2K worlds, full bloom, 100% density',
     pixelRatio: 1.5,
-    textureMax: 2048,
+    textureMax: 1024,
     keyTextureMax: 4096,
     anisotropy: 8,
     sphereWidth: 96,
     sphereHeight: 64,
     particles: 1,
     bloom: true,
-    bloomStrength: 0.56,
+    bloomStrength: 0.52,
     shadows: true,
     antialias: true,
     labels: 20,
     starfield: true,
-    composerScale: 0.75,
+    composerScale: 0.7,
     glowSprites: true,
-    maxPixelRatio: 1.5
+    maxPixelRatio: 1.5,
+    textureBudget: 132
   },
   ULTRA: {
     id: 'ULTRA',
     label: 'Ultra',
-    blurb: 'High-end GPU · 4K key textures, deep bloom, full density',
+    blurb: 'High-end GPU · 4K Earth & skybox, deep bloom, full density',
     pixelRatio: 1.5,
     textureMax: 2048,
     keyTextureMax: 4096,
@@ -100,11 +103,32 @@ export const TIERS = {
     antialias: true,
     labels: 28,
     starfield: true,
-    composerScale: 0.9,
+    composerScale: 0.8,
     glowSprites: true,
-    maxPixelRatio: 1.5
+    maxPixelRatio: 1.5,
+    textureBudget: 176
   }
 };
+
+/**
+ * A lost context must never repeat on the next boot. The recovery path drops
+ * one tier and stores the ceiling for this tab only; a manual tier choice in
+ * Settings clears it.
+ */
+const SAFE_KEY = 'astralis.safe-tier.v1';
+
+function readSafeTier() {
+  try {
+    const value = sessionStorage.getItem(SAFE_KEY);
+    return value && TIERS[value] ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function clearSafeTier() {
+  try { sessionStorage.removeItem(SAFE_KEY); } catch { /* private mode */ }
+}
 
 function readPreference() {
   try {
@@ -165,7 +189,6 @@ export function detectTier() {
   const coarse = window.matchMedia?.('(pointer: coarse)').matches ?? false;
   const touch = navigator.maxTouchPoints > 0 || coarse;
   const width = Math.min(window.screen?.width || 1280, window.screen?.height || 800);
-  const dpr = window.devicePixelRatio || 1;
   const gl = probeWebGL();
   const renderer = (gl?.renderer || '').toLowerCase();
   const vendor = (gl?.vendor || '').toLowerCase();
@@ -197,10 +220,10 @@ export function detectTier() {
   // HIGH is only handed out when the renderer string proves a dedicated GPU.
   // Browsers that hide the renderer (privacy hardening, some VMs) look like
   // "8 cores, 8 GB" and would otherwise receive 400 MB of textures on an
-  // integrated chip. Conservative by default; HIGH/ULTRA remain one click
-  // away in Settings.
-  if (dedicated && cores >= 8 && memory >= 8) {
-    if (highEndGpu && cores >= 12 && dpr <= 2) return 'ULTRA';
+  // integrated chip. AUTO never assigns ULTRA: even a proven laptop GPU can
+  // hit a browser or driver texture ceiling, and ULTRA stays one click away
+  // in Settings for anyone who wants the deepest budget.
+  if (dedicated && cores >= 8 && memory >= 8 && maxTexture >= 8192) {
     return 'HIGH';
   }
   if (intel || cores >= 4) return 'MED';
@@ -208,9 +231,12 @@ export function detectTier() {
 }
 
 export function resolveTier(preference = readPreference()) {
-  if (preference !== 'AUTO' && TIERS[preference]) return TIERS[preference];
-  const detected = detectTier();
-  return TIERS[detected] || TIERS.MED;
+  let tier = preference !== 'AUTO' && TIERS[preference]
+    ? TIERS[preference]
+    : (TIERS[detectTier()] || TIERS.MED);
+  const safe = readSafeTier();
+  if (safe && TIER_ORDER.indexOf(tier.id) > TIER_ORDER.indexOf(safe)) tier = TIERS[safe];
+  return tier;
 }
 
 /**
@@ -229,7 +255,9 @@ export function clampTier(tier, glMaxTexture = 4096) {
 
 export class QualityController {
   constructor() {
-    this.preference = readPreference();
+    // A recovery reload pins AUTO to a safe ceiling; otherwise the visitor's
+    // saved preference wins.
+    this.preference = readSafeTier() ? 'AUTO' : readPreference();
     this.detected = detectTier();
     this.tier = clampTier(resolveTier(this.preference));
     this.gl = readRenderer(null);
@@ -237,11 +265,29 @@ export class QualityController {
 
   get isAuto() { return this.preference === 'AUTO'; }
   get label() { return this.isAuto ? `AUTO · ${this.tier.id}` : this.tier.label; }
+  get isLowestTier() { return this.tier.id === 'LOW'; }
 
   set(preference) {
+    // An explicit choice is the visitor overriding our safety guess.
+    clearSafeTier();
     this.preference = savePreference(preference);
     this.tier = clampTier(resolveTier(this.preference));
     return this.tier;
+  }
+
+  /**
+   * Called after a lost context. Drops one tier, pins that ceiling for this
+   * tab and returns the new id. The caller reloads so the renderer, composer,
+   * materials and geometry are all rebuilt at the smaller budget.
+   */
+  downgradeForRecovery() {
+    const order = ['LOW', 'MED', 'HIGH', 'ULTRA'];
+    const current = Math.max(0, order.indexOf(this.tier.id));
+    const next = order[Math.max(0, current - 1)];
+    try { sessionStorage.setItem(SAFE_KEY, next); } catch { /* private mode */ }
+    this.preference = 'AUTO';
+    this.tier = clampTier(TIERS[next]);
+    return next;
   }
 
   /** Replace this.tier's texture caps with the real GL ceiling. */

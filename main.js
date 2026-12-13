@@ -24,6 +24,7 @@ function bootstrap() {
 
   const intro = new IntroLoader($('intro'), { onEnter: () => engine?.start() });
   let engine = null;
+  let recoveryTimer = null;
 
   try {
     engine = new AstralisEngine({
@@ -40,8 +41,34 @@ function bootstrap() {
       },
       onModeChange: (mode) => hud?.setFlightMode(mode === 'flight'),
       onContext: (state) => {
-        if (state === 'lost') hud?.toast('WebGL context lost. The observatory is restoring the scene…', 12000);
-        else hud?.toast('Renderer restored. Textures are streaming back in.', 7000);
+        if (state === 'lost') {
+          hud?.toast('GPU memory limit reached. Restarting at a safer quality tier…', 9000);
+          if (recoveryTimer) return;
+          // A lost context cannot always be rebuilt on the same budget. Give
+          // the engine five seconds to restore in place, then drop one tier
+          // and reload so renderer, composer and materials all rebuild small.
+          recoveryTimer = setTimeout(() => {
+            recoveryTimer = null;
+            const wasLowest = quality.isLowestTier;
+            let lowTried = false;
+            try { lowTried = sessionStorage.getItem('astralis.low-recovery') === '1'; } catch { /* private mode */ }
+            quality.downgradeForRecovery();
+            if (wasLowest) {
+              if (lowTried) {
+                hud?.toast('WebGL could not be restored. Reload the page or try another browser.', 0);
+                return;
+              }
+              try { sessionStorage.setItem('astralis.low-recovery', '1'); } catch { /* private mode */ }
+            }
+            window.location.reload();
+          }, 5000);
+        } else {
+          if (recoveryTimer) {
+            clearTimeout(recoveryTimer);
+            recoveryTimer = null;
+          }
+          hud?.toast('Renderer restored. Textures are streaming back in.', 7000);
+        }
       }
     });
   } catch (error) {
