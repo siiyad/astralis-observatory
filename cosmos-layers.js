@@ -18,12 +18,15 @@ export class Cosmos {
     this.pixelRatio = pixelRatio;
     this.activeLayer = 0;
 
-    const skyTex = textures.get('4k_stars_milky_way.jpg') || null;
+    const skyTex = textures?.get('4k_stars_milky_way.jpg') || null;
+    // A texture object can exist as a boot placeholder before its pixels
+    // arrive; only tint the skybox when an actual image is bound.
+    const hasSkyImage = Boolean(skyTex && skyTex.image);
     const skyMat = new THREE.MeshBasicMaterial({
       map: skyTex,
       side: THREE.BackSide,
       depthWrite: false,
-      color: skyTex ? 0x707070 : 0x05070b,
+      color: hasSkyImage ? 0x707070 : 0x05070b,
       fog: false
     });
     this.skybox = new THREE.Mesh(new THREE.SphereGeometry(9000, 64, 32), skyMat);
@@ -136,20 +139,50 @@ export class Cosmos {
   }
 
   dispose() {
+    // Textures come from the engine and are disposed there; anything created
+    // inside a layer (glow sprites, procedural fallbacks) is owned here.
+    const sharedTextures = new Set();
+    if (this.textures && typeof this.textures.values === 'function') {
+      for (const texture of this.textures.values()) sharedTextures.add(texture);
+    }
+
     const geometries = new Set();
     const materials = new Set();
-    this.scene.traverse((o) => {
-      if (o.geometry) geometries.add(o.geometry);
-      if (o.material) {
-        const mats = Array.isArray(o.material) ? o.material : [o.material];
-        for (const m of mats) materials.add(m);
+    const collect = (root) => {
+      if (!root) return;
+      root.traverse((object) => {
+        if (object.geometry) geometries.add(object.geometry);
+        if (object.material) {
+          const list = Array.isArray(object.material) ? object.material : [object.material];
+          for (const material of list) materials.add(material);
+        }
+      });
+    };
+    collect(this.skybox);
+    for (const layer of this.layers) collect(layer.group);
+
+    for (const geometry of geometries) geometry.dispose();
+
+    const textureSlots = [
+      'map', 'alphaMap', 'bumpMap', 'normalMap', 'roughnessMap',
+      'metalnessMap', 'emissiveMap', 'aoMap', 'specularMap'
+    ];
+    for (const material of materials) {
+      for (const slot of textureSlots) {
+        const texture = material[slot];
+        if (texture && !sharedTextures.has(texture)) texture.dispose();
       }
-    });
-    for (const g of geometries) g.dispose();
-    for (const m of materials) {
-      if (m.map) m.map.dispose();
-      m.dispose();
+      material.dispose();
     }
+
+    if (this.skybox) {
+      this.scene?.remove(this.skybox);
+      this.skybox = null;
+    }
+    for (const layer of this.layers) this.scene?.remove(layer.group);
+    this.layers.length = 0;
+    this.labels = [];
+    this.stats = {};
   }
 }
 

@@ -18,47 +18,229 @@ import {
 } from './ephemeris.js';
 import { glowSprite } from './cosmos/common.js';
 
-/* 8K equirectangular maps decode to ~128 MiB each in VRAM (plus mipmaps).
- * Six of them exhausted mid-range GPUs and caused CONTEXT_LOST_WEBGL, which
- * Chrome composites as a white radial blob until the page reloads. Capping
- * every texture at 4K cuts the resident set by roughly 75% with no visible
- * loss: the closest Earth view renders the globe ~250 px wide. */
+/* ------------------------------------------------------------------ *
+ *  Texture budget
+ *
+ *  The albedo maps are 8K equirectangular JPEGs: decoded they are
+ *  8192 x 4096 x 4 bytes = 128 MiB each, ~170 MiB once mipmaps are built.
+ *  Uploading a dozen of those in one frame is enough to reset the Windows
+ *  GPU driver (TDR); Chrome then blocks the page from creating another
+ *  context ("web page caused context loss and was blocked"). Three rules
+ *  keep the resident set inside a 4-6 GB GPU:
+ *
+ *    1. Decode through createImageBitmap() and resize while decoding, so
+ *       the full-resolution RGBA buffer never reaches the GPU.
+ *    2. Hero maps (Earth, Moon, Saturn, skybox) cap at 4096 px; every other
+ *       body caps at 2048 px. Both drop to 2048/1024 when the GPU reports
+ *       MAX_TEXTURE_SIZE < 8192.
+ *    3. Upload one texture at a time, yielding to the compositor between
+ *       uploads, and release the decoded bitmap/canvas immediately after.
+ * ------------------------------------------------------------------ */
 const MAX_TEXTURE_EDGE = 4096;
+const MAX_TEXTURE_EDGE_STANDARD = 2048;
+const MAX_PIXEL_RATIO = 1.5;
+const TEXTURE_UPLOAD_GAP_MS = 32;
 
+/**
+ * `priority: 0` blocks the boot overlay: the scene cannot be assembled
+ * without the skybox and the bodies the opening shot looks at. `priority: 1`
+ * streams in after the first frame, one at a time.
+ *
+ * `aliases` keeps the keys the cosmos layers already ask for working while
+ * the engine source of truth switches to the lighter 4K originals (the maps
+ * are downscaled anyway, so an 8K download only costs bandwidth and decode
+ * time, never detail on screen).
+ */
 const TEXTURE_DEFS = [
-  { name: '4k_stars_milky_way.jpg', srgb: true },
-  { name: '8k_sun.jpg', srgb: true },
-  { name: '4k_mercury.jpg', srgb: true },
-  { name: '4k_venus_atmosphere.jpg', srgb: true },
-  { name: '4k_earth_daymap.jpg', srgb: true },
-  { name: '4k_earth_nightmap.jpg', srgb: true },
-
-  { name: '8k_earth_nightmap.jpg', srgb: true },
-  { name: '8k_earth_clouds.jpg', srgb: true },
-  { name: 'earth_normal_2048.jpg', srgb: false },
-  { name: 'earth_specular_2048.jpg', srgb: false },
-  { name: '4k_moon.jpg', srgb: true },
-  { name: '4k_mars.jpg', srgb: true },
-  { name: '8k_jupiter.jpg', srgb: true },
-  { name: '8k_saturn.jpg', srgb: true },
-  { name: '8k_saturn_ring_alpha.png', srgb: true },
-  { name: '2k_uranus.jpg', srgb: true },
-  { name: '2k_neptune.jpg', srgb: true }
+  { name: '4k_stars_milky_way.jpg', srgb: true, priority: 0, hero: true },
+  { name: '4k_earth_daymap.jpg', srgb: true, priority: 0, hero: true },
+  { name: '4k_earth_nightmap.jpg', srgb: true, priority: 0, hero: true, aliases: ['8k_earth_nightmap.jpg'] },
+  { name: '4k_earth_clouds.jpg', srgb: true, priority: 0, hero: true, aliases: ['8k_earth_clouds.jpg'] },
+  { name: 'earth_normal_2048.jpg', srgb: false, priority: 0, hero: true },
+  { name: 'earth_specular_2048.jpg', srgb: false, priority: 0, hero: true },
+  { name: '8k_sun.jpg', srgb: true, priority: 0 },
+  { name: '4k_moon.jpg', srgb: true, priority: 0, hero: true },
+  { name: '8k_saturn.jpg', srgb: true, priority: 1, hero: true },
+  { name: '8k_saturn_ring_alpha.png', srgb: true, priority: 1, hero: true },
+  { name: '8k_jupiter.jpg', srgb: true, priority: 1 },
+  { name: '4k_mercury.jpg', srgb: true, priority: 1 },
+  { name: '4k_venus_atmosphere.jpg', srgb: true, priority: 1 },
+  { name: '4k_mars.jpg', srgb: true, priority: 1 },
+  { name: '2k_uranus.jpg', srgb: true, priority: 1 },
+  { name: '2k_neptune.jpg', srgb: true, priority: 1 }
 ];
 
-function fitTextureImage(image, maxEdge = MAX_TEXTURE_EDGE) {
-  const w = image?.width || image?.naturalWidth || 0;
-  const h = image?.height || image?.naturalHeight || 0;
-  if (!w || !h || Math.max(w, h) <= maxEdge) return image;
-  const ratio = maxEdge / Math.max(w, h);
+const isImageBitmap = (value) =>
+  typeof ImageBitmap !== 'undefined' && value instanceof ImageBitmap;
+
+function textureMaxEdgeFor(def, maxTextureSize) {
+  const gpuLimit = Number.isFinite(maxTextureSize) && maxTextureSize > 0
+    ? maxTextureSize
+    : MAX_TEXTURE_EDGE_STANDARD;
+  const heroCap = gpuLimit >= 8192 ? MAX_TEXTURE_EDGE : MAX_TEXTURE_EDGE_STANDARD;
+  const cap = def.hero ? heroCap : MAX_TEXTURE_EDGE_STANDARD;
+  return Math.max(256, Math.min(cap, gpuLimit));
+}
+
+function fitDimensions(width, height, maxEdge) {
+  const edge = Math.max(width, height);
+  if (!edge || edge <= maxEdge) return { width, height, scaled: false };
+  const ratio = maxEdge / edge;
+  return {
+    width: Math.max(1, Math.round(width * ratio)),
+    height: Math.max(1, Math.round(height * ratio)),
+    scaled: true
+  };
+}
+
+function drawToCappedCanvas(source, width, height) {
   const canvas = document.createElement('canvas');
-  canvas.width = Math.max(1, Math.round(w * ratio));
-  canvas.height = Math.max(1, Math.round(h * ratio));
+  canvas.width = width;
+  canvas.height = height;
+  // alpha must stay enabled: the Saturn ring map is a cut-out PNG.
   const ctx = canvas.getContext('2d');
-  if (!ctx) return image;
-  ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+  if (!ctx) return null;
+  ctx.drawImage(source, 0, 0, width, height);
   return canvas;
 }
+
+/**
+ * Release the CPU-side copy of a texture once the GPU owns the pixels.
+ * `ImageBitmap.close()` is required — GC alone can keep the decoded buffer
+ * alive for the lifetime of the tab.
+ */
+function releaseTextureSource(source) {
+  if (!source) return;
+  if (isImageBitmap(source)) {
+    source.close();
+    return;
+  }
+  if (typeof HTMLCanvasElement !== 'undefined' && source instanceof HTMLCanvasElement) {
+    source.width = 1;
+    source.height = 1;
+  }
+}
+
+/**
+ * Fetch + decode a texture and bring it inside the VRAM budget before it is
+ * ever handed to WebGL. Resolves to `{ image, width, height, release }`,
+ * where `image` is a canvas (flipY behaves identically in every browser)
+ * already capped at `maxEdge`.
+ */
+async function decodeTextureImage(url, maxEdge) {
+  if (typeof fetch === 'function' && typeof createImageBitmap === 'function') {
+    let decoded = null;
+    try {
+      const response = await fetch(url, { cache: 'force-cache' });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const blob = await response.blob();
+      decoded = await createImageBitmap(blob);
+      const dims = fitDimensions(decoded.width, decoded.height, maxEdge);
+
+      let resized = decoded;
+      if (dims.scaled) {
+        try {
+          // Chrome/Edge resize inside the decoder, so the 128 MiB RGBA
+          // buffer is never materialised at full size.
+          resized = await createImageBitmap(decoded, {
+            resizeWidth: dims.width,
+            resizeHeight: dims.height,
+            resizeQuality: 'high'
+          });
+        } catch (error) {
+          resized = decoded;
+        }
+      }
+
+      const canvas = drawToCappedCanvas(
+        resized, dims.width, dims.height
+      );
+      if (!canvas) throw new Error(`Could not resize ${url}`);
+      if (resized !== decoded) resized.close();
+      decoded.close();
+      return {
+        image: canvas,
+        width: canvas.width,
+        height: canvas.height,
+        release() { releaseTextureSource(canvas); }
+      };
+    } catch (error) {
+      if (decoded) {
+        try { decoded.close(); } catch (closeError) { /* already released */ }
+      }
+      console.warn(`[ASTRALIS] bitmap decode failed for ${url}; retrying via <img>`, error);
+    }
+  }
+  return decodeViaImageElement(url, maxEdge);
+}
+
+function decodeViaImageElement(url, maxEdge) {
+  return new Promise((resolve, reject) => {
+    const image = new Image();
+    image.decoding = 'async';
+    image.onload = () => {
+      const width = image.naturalWidth || image.width;
+      const height = image.naturalHeight || image.height;
+      if (!width || !height) {
+        reject(new Error(`Empty image: ${url}`));
+        return;
+      }
+      const dims = fitDimensions(width, height, maxEdge);
+      const canvas = dims.scaled
+        ? drawToCappedCanvas(image, dims.width, dims.height)
+        : drawToCappedCanvas(image, width, height);
+      if (!canvas) {
+        reject(new Error(`Could not draw ${url}`));
+        return;
+      }
+      image.onload = null;
+      image.onerror = null;
+      resolve({
+        image: canvas,
+        width: canvas.width,
+        height: canvas.height,
+        release() { releaseTextureSource(canvas); }
+      });
+    };
+    image.onerror = () => reject(new Error(`Image decode failed: ${url}`));
+    image.src = url;
+  });
+}
+
+function configureTexture(texture, def, anisotropy) {
+  texture.colorSpace = def.srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+  texture.anisotropy = Math.max(1, anisotropy);
+  texture.wrapS = THREE.RepeatWrapping;
+  texture.wrapT = THREE.ClampToEdgeWrapping;
+  texture.minFilter = THREE.LinearMipmapLinearFilter;
+  texture.magFilter = THREE.LinearFilter;
+  texture.generateMipmaps = true;
+}
+
+function createPlaceholderTexture(def) {
+  const canvas = document.createElement('canvas');
+  canvas.width = 2;
+  canvas.height = 2;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.fillStyle = def.srgb ? '#252a33' : '#808080';
+    ctx.fillRect(0, 0, 2, 2);
+  }
+  const texture = new THREE.Texture(canvas);
+  configureTexture(texture, def, 1);
+  texture.needsUpdate = true;
+  texture.userData.astralisPlaceholder = true;
+  return texture;
+}
+
+function estimateTextureBytes(width, height) {
+  return Math.round(width * height * 4 * (4 / 3));
+}
+
+const nextFrame = () => new Promise((resolve) => {
+  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => resolve());
+  else setTimeout(resolve, 16);
+});
 
 const C = 299792.458;
 const FOCUS_RADIUS = {
@@ -86,6 +268,28 @@ export class AstralisEngine {
     this.cosmos = null;
     this.audio = new CosmicAudio();
     this.textures = new Map();
+    this.textureBytes = 0;
+    this.debug = typeof location !== 'undefined' && location.search.includes('debug');
+
+    this.contextLost = false;
+    this.contextCreationError = null;
+    this.disposed = false;
+    this._booted = false;
+    this._initPromise = null;
+    this._rafId = 0;
+    this._resizeTimer = 0;
+    this._restoreGeneration = 0;
+    this._restoring = false;
+    this._composerPixelRatio = 0;
+    this._textureBytes = new Map();
+    this._textureStreamPromise = null;
+    this._contextBanner = null;
+    this._onContextLost = null;
+    this._onContextRestored = null;
+    this._onContextCreationError = null;
+    this.maxTextureSize = MAX_TEXTURE_EDGE_STANDARD;
+    this.maxAnisotropy = 1;
+    this.pixelRatio = Math.min(window.devicePixelRatio || 1, MAX_PIXEL_RATIO);
 
     this.jd = julianDate(new Date());
     this.paused = false;
@@ -126,38 +330,31 @@ export class AstralisEngine {
   /* ================================================================ *
    *  Boot
    * ================================================================ */
-  async init(onProgress = () => {}) {
-    this.renderer = new THREE.WebGLRenderer({
-      canvas: this.canvas,
-      antialias: false,
-      logarithmicDepthBuffer: true,
-      powerPreference: 'high-performance',
-      alpha: false,
-      stencil: false
-    });
-    this.pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
-    this.renderer.setPixelRatio(this.pixelRatio * this.renderScale);
-    this.renderer.setSize(window.innerWidth, window.innerHeight);
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    // Exposure above 1.0 pushed the Sun and city lights past the bloom
-    // threshold; 1.0 keeps Earth crisp against a deep, near-black sky.
-    this.renderer.toneMappingExposure = 1.0;
-    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-    this.renderer.setClearColor(0x02040a, 1);
+  /**
+   * Idempotent boot. A second call — React StrictMode, a hot reload, a
+   * retry after a transient failure — joins the in-flight promise instead of
+   * building a second WebGLRenderer (and a second set of GPU buffers) on the
+   * same canvas.
+   */
+  init(onProgress = () => {}) {
+    if (this._booted) return Promise.resolve(this);
+    if (!this._initPromise) {
+      this._initPromise = this._boot(onProgress)
+        .then(() => {
+          this._booted = true;
+          return this;
+        })
+        .catch((error) => {
+          this._initPromise = null;
+          throw error;
+        });
+    }
+    return this._initPromise;
+  }
 
-    // A lost GPU context is not a shader bug, but Chrome leaves the canvas
-    // showing a white radial smear. Trap it, stop the render loop and surface
-    // a dark, readable recovery state instead of the whiteout.
-    this.canvas.addEventListener('webglcontextlost', (event) => {
-      event.preventDefault();
-      this.contextLost = true;
-      this.started = false;
-      if (this.callbacks.onContextLost) this.callbacks.onContextLost();
-    }, false);
-    this.canvas.addEventListener('webglcontextrestored', () => {
-      this.contextLost = true;
-      window.location.reload();
-    }, false);
+  async _boot(onProgress = () => {}) {
+    if (!this.renderer) this._createRenderer();
+    this._applyViewport();
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x02040a);
@@ -167,23 +364,16 @@ export class AstralisEngine {
     this.camera.position.set(0, 20, 60);
     this.scene.add(this.camera);
 
-    this.composer = new EffectComposer(this.renderer);
-    if (this.composer.setPixelRatio) this.composer.setPixelRatio(this.pixelRatio);
-    this.renderPass = new RenderPass(this.scene, this.camera);
-    // Strength/radius/threshold: only genuine HDR highlights (Sun, beacons)
-    // bloom; the diffuse scene stays below 0.92 so a single frame cannot be
-    // washed out by additive particle overdraw.
-    this.bloomPass = new UnrealBloomPass(
-      new THREE.Vector2(window.innerWidth, window.innerHeight), 0.35, 0.35, 0.92
-    );
-    this.outputPass = new OutputPass();
-    this.composer.addPass(this.renderPass);
-    this.composer.addPass(this.bloomPass);
-    this.composer.addPass(this.outputPass);
+    this._createComposer();
+    this._applyViewport();
 
     onProgress(2, 'Initialising WebGL2 context');
-    await this.loadTextures(onProgress);
-    onProgress(92, 'Compiling shaders and assembling the observable universe');
+    this._createTexturePlaceholders();
+    // Only the opening shot blocks the boot overlay. Every other map streams
+    // in one at a time once the first frame is on screen.
+    const critical = TEXTURE_DEFS.filter((def) => def.priority === 0);
+    await this.loadTextures(onProgress, critical, 4, 82);
+    onProgress(86, 'Compiling shaders and assembling the observable universe');
 
     this.cosmos = new Cosmos({
       scene: this.scene, textures: this.textures, pixelRatio: this.pixelRatio
@@ -193,7 +383,8 @@ export class AstralisEngine {
       onSelect: (id) => this.focusObject(id)
     });
     this.labelLayer.build(this.cosmos.labels);
-    this.cosmos.setResolution(window.innerWidth * this.pixelRatio, window.innerHeight * this.pixelRatio);
+    const pr = this._effectivePixelRatio();
+    this.cosmos.setResolution(window.innerWidth * pr, window.innerHeight * pr);
 
     this.createMeasureRig();
     this.createStarStreaks();
@@ -220,60 +411,306 @@ export class AstralisEngine {
       scaleMix: 0, showOrbits: true, showGrid: false, showHabitable: false
     });
     this.applyInitialView();
-    this.resize();
+    this._applyViewport();
     this.started = true;
     this.lastFrame = performance.now();
-    requestAnimationFrame(this.animate);
+    this.resumeAnimationLoop();
 
     onProgress(100, 'Observatory online');
     if (this.callbacks.onScaleChange) this.callbacks.onScaleChange(0);
     if (this.callbacks.onReady) this.callbacks.onReady();
+
+    // Let the opening frame land before the first deferred upload competes
+    // with the boot-out animation for main-thread time.
+    this._textureStreamPromise = this._streamDeferredTextures();
     return this;
   }
 
-  async loadTextures(onProgress) {
-    const loader = new THREE.TextureLoader();
-    const total = TEXTURE_DEFS.length;
-    const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
-    for (let i = 0; i < total; i++) {
-      const def = TEXTURE_DEFS[i];
-      const pct = 4 + (i / total) * 86;
-      onProgress(pct, `Streaming ${def.name}  ·  ${i + 1}/${total}`);
-      // eslint-disable-next-line no-await-in-loop
-      await new Promise((resolve) => {
-        loader.load(
-          `./textures/${def.name}`,
-          (texture) => {
-            const source = texture.image;
-            const fitted = fitTextureImage(source);
-            if (fitted !== source) {
-              texture.image = fitted;
-              texture.needsUpdate = true;
-            }
-            texture.colorSpace = def.srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
-            texture.anisotropy = maxAniso;
-            texture.wrapS = THREE.RepeatWrapping;
-            texture.wrapT = THREE.ClampToEdgeWrapping;
-            texture.minFilter = THREE.LinearMipmapLinearFilter;
-            texture.magFilter = THREE.LinearFilter;
-            texture.generateMipmaps = true;
-            this.textures.set(def.name, texture);
-            resolve();
-          },
-          (xhr) => {
-            if (xhr.total) {
-              const frac = Math.min(1, xhr.loaded / xhr.total);
-              onProgress(4 + ((i + frac) / total) * 86, `Streaming ${def.name}  ·  ${Math.round(frac * 100)}%`);
-            }
-          },
-          (err) => {
-            console.warn(`[ASTRALIS] texture unavailable: ${def.name}`, err);
-            resolve();
-          }
-        );
+  _createRenderer() {
+    this._onContextCreationError = (event) => {
+      this.contextCreationError = event?.statusMessage || 'WebGL context creation failed';
+      console.error(`[ASTRALIS] WebGL context creation error: ${this.contextCreationError}`);
+    };
+    this._onContextLost = (event) => {
+      // preventDefault() is what asks Chrome to restore the context instead of
+      // permanently blocking this page's GPU access.
+      if (event && typeof event.preventDefault === 'function') event.preventDefault();
+      if (this.disposed) return;
+      this.contextLost = true;
+      this.pauseAnimationLoop();
+      this.showContextLostBanner();
+      if (this.callbacks.onContextLost) this.callbacks.onContextLost(event);
+    };
+    this._onContextRestored = () => {
+      if (this.disposed) return;
+      if (this.callbacks.onContextRestoreStart) this.callbacks.onContextRestoreStart();
+      this.restoreContext().catch((error) => {
+        console.error('[ASTRALIS] GPU context restore failed', error);
+        if (this.callbacks.onContextRestoreFailed) this.callbacks.onContextRestoreFailed(error);
       });
-      onProgress(4 + ((i + 1) / total) * 86, `${def.name} resident`);
+    };
+
+    this.canvas.addEventListener('webglcontextcreationerror', this._onContextCreationError, false);
+
+    try {
+      this.renderer = new THREE.WebGLRenderer({
+        canvas: this.canvas,
+        antialias: false,
+        logarithmicDepthBuffer: true,
+        powerPreference: 'high-performance',
+        alpha: false,
+        stencil: false,
+        depth: true,
+        // Never hold an extra full-resolution colour buffer every frame.
+        // Captures re-render synchronously right before readback instead.
+        preserveDrawingBuffer: false
+      });
+    } catch (error) {
+      throw new Error(
+        this.contextCreationError || `WebGL2 context unavailable: ${error.message}`
+      );
     }
+
+    // Register AFTER the renderer: WebGLRenderer installs its own restored
+    // listener in the constructor, and three.js must rebuild its GL state
+    // before `restoreContext()` starts re-uploading textures.
+    this.canvas.addEventListener('webglcontextlost', this._onContextLost, false);
+    this.canvas.addEventListener('webglcontextrestored', this._onContextRestored, false);
+
+    this.pixelRatio = Math.min(window.devicePixelRatio || 1, MAX_PIXEL_RATIO);
+    this.renderer.setPixelRatio(this._effectivePixelRatio());
+    this.renderer.setSize(window.innerWidth, window.innerHeight, true);
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    // Exposure above 1.0 pushed the Sun and city lights past the bloom
+    // threshold; 1.0 keeps Earth crisp against a deep, near-black sky.
+    this.renderer.toneMappingExposure = 1.0;
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.setClearColor(0x02040a, 1);
+
+    const gl = this.renderer.getContext();
+    this.maxTextureSize = gl.getParameter(gl.MAX_TEXTURE_SIZE) || MAX_TEXTURE_EDGE_STANDARD;
+    // Anisotropy above 4 buys nothing for globes that are rarely wider than
+    // 600 px on screen and costs transform samples on every fragment.
+    this.maxAnisotropy = Math.min(4, this.renderer.capabilities.getMaxAnisotropy());
+  }
+
+  _supportsHalfFloatTargets() {
+    if (!this.renderer) return false;
+    try {
+      return this.renderer.extensions.has('EXT_color_buffer_float') ||
+        this.renderer.extensions.has('EXT_color_buffer_half_float');
+    } catch (error) {
+      return false;
+    }
+  }
+
+  _createComposer() {
+    if (!this.renderer || !this.scene || !this.camera) return;
+    if (this.composer) {
+      // After a context loss the old render targets reference GL objects that
+      // belonged to the destroyed context; deleting them against the new one
+      // only produces INVALID_OPERATION warnings. Drop the wrapper and let GC
+      // reclaim it — the GPU objects died with the context.
+      if (!this.contextLost) {
+        try { this.composer.dispose(); } catch (error) { /* already lost */ }
+      }
+      this.composer = null;
+    }
+
+    // EffectComposer defaults to HalfFloatType, which is silently incomplete
+    // on GPUs without extended colour-buffer support. Probe once and fall
+    // back to an 8-bit target rather than rendering to an incomplete FBO.
+    const halfFloat = this._supportsHalfFloatTargets();
+    const target = new THREE.WebGLRenderTarget(1, 1, {
+      type: halfFloat ? THREE.HalfFloatType : THREE.UnsignedByteType,
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      depthBuffer: true,
+      stencilBuffer: false
+    });
+    target.texture.name = 'astralis.composer';
+
+    this.composer = new EffectComposer(this.renderer, target);
+    this.renderPass = new RenderPass(this.scene, this.camera);
+    // Strength/radius/threshold: only genuine HDR highlights (Sun, beacons)
+    // bloom; the diffuse scene stays below 0.92 so a single frame cannot be
+    // washed out by additive particle overdraw.
+    this.bloomPass = new UnrealBloomPass(new THREE.Vector2(1, 1), 0.35, 0.35, 0.92);
+    this.outputPass = new OutputPass();
+    this.composer.addPass(this.renderPass);
+    this.composer.addPass(this.bloomPass);
+    this.composer.addPass(this.outputPass);
+    this.composer.setPixelRatio(this._effectivePixelRatio());
+    this._composerPixelRatio = this._effectivePixelRatio();
+    this.composer.setSize(window.innerWidth, window.innerHeight);
+    this.composerType = halfFloat ? 'HalfFloat' : 'UnsignedByte';
+    if (!halfFloat) {
+      console.info('[ASTRALIS] half-float render targets unavailable · using 8-bit composer targets');
+    }
+  }
+
+  _createTexturePlaceholders() {
+    for (const def of TEXTURE_DEFS) {
+      if (this.textures.has(def.name)) continue;
+      const texture = createPlaceholderTexture(def);
+      this.textures.set(def.name, texture);
+      for (const alias of def.aliases || []) this.textures.set(alias, texture);
+    }
+  }
+
+  async loadTextures(onProgress = () => {}, defs = TEXTURE_DEFS, startPct = 4, endPct = 96) {
+    if (!this.renderer) return;
+    const total = Math.max(1, defs.length);
+    for (let i = 0; i < defs.length; i++) {
+      if (this.disposed) return;
+      if (this.contextLost && !this._restoring) return;
+      const def = defs[i];
+      const pct = startPct + (i / total) * (endPct - startPct);
+      onProgress(pct, `Streaming ${def.name}  ·  ${i + 1}/${total}`);
+      // Sequential by design: one decode, one GPU upload, one yield. A burst
+      // of 8K uploads in a single frame is exactly what trips TDR.
+      // eslint-disable-next-line no-await-in-loop
+      await this._loadTextureDef(def);
+      onProgress(startPct + ((i + 1) / total) * (endPct - startPct), `${def.name} resident`);
+      // eslint-disable-next-line no-await-in-loop
+      await this._yieldToCompositor();
+    }
+  }
+
+  async _loadTextureDef(def) {
+    const texture = this.textures.get(def.name);
+    if (!texture || this.disposed) return;
+    const maxEdge = textureMaxEdgeFor(def, this.maxTextureSize);
+    let decoded = null;
+    try {
+      decoded = await decodeTextureImage(`./textures/${def.name}`, maxEdge);
+      if (this.disposed) return;
+      configureTexture(texture, def, this.maxAnisotropy);
+      texture.image = decoded.image;
+      texture.needsUpdate = true;
+      texture.userData.astralisPlaceholder = false;
+      texture.userData.astralisWidth = decoded.width;
+      texture.userData.astralisHeight = decoded.height;
+      this._textureBytes.set(def.name, estimateTextureBytes(decoded.width, decoded.height));
+      this.textureBytes = Array.from(this._textureBytes.values())
+        .reduce((sum, bytes) => sum + bytes, 0);
+      // Upload now, while the pixels are hot, then let the decoded canvas go.
+      // While a restore is rebuilding the GPU, the browser has already handed
+      // three.js a live context even though `contextLost` stays true until the
+      // last texture is resident; uploads are safe and keep the rebuild
+      // staggered instead of bursting on the first frame.
+      if (!this.contextLost || this._restoring) this.renderer.initTexture(texture);
+    } catch (error) {
+      texture.userData.astralisError = true;
+      console.warn(`[ASTRALIS] texture unavailable: ${def.name}`, error);
+    } finally {
+      if (decoded) decoded.release();
+    }
+  }
+
+  async _streamDeferredTextures() {
+    const deferred = TEXTURE_DEFS.filter((def) => def.priority > 0);
+    if (!deferred.length || this.disposed) return;
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    if (this.disposed || this.contextLost) return;
+    await this.loadTextures((pct, message) => {
+      if (this.callbacks.onTextureProgress) this.callbacks.onTextureProgress(pct, message);
+    }, deferred, 0, 100);
+    if (this.disposed) return;
+    if (this.debug) {
+      console.info(
+        `[ASTRALIS] GPU texture residency ≈ ${this.textureMb} MiB · ` +
+        `${this.renderer.info.memory.textures} textures · ` +
+        `${this.renderer.info.memory.geometries} geometries`
+      );
+    }
+  }
+
+  _yieldToCompositor() {
+    return new Promise((resolve) => {
+      const raf = typeof requestAnimationFrame === 'function'
+        ? requestAnimationFrame
+        : (cb) => setTimeout(cb, 16);
+      raf(() => setTimeout(resolve, TEXTURE_UPLOAD_GAP_MS));
+    });
+  }
+
+  whenIdle() {
+    return (this._textureStreamPromise || Promise.resolve()).then(() => this);
+  }
+
+  get textureMb() {
+    return Math.round(this.textureBytes / (1024 * 1024));
+  }
+
+  /* ================================================================ *
+   *  Context loss / restore
+   * ================================================================ */
+  pauseAnimationLoop() {
+    if (this._rafId) {
+      cancelAnimationFrame(this._rafId);
+      this._rafId = 0;
+    }
+  }
+
+  resumeAnimationLoop() {
+    if (this.disposed || this.contextLost || !this.started || this._rafId) return;
+    this.lastFrame = performance.now();
+    this._rafId = requestAnimationFrame(this.animate);
+  }
+
+  showContextLostBanner() {
+    if (this.callbacks.onContextLost) return; // host UI owns the message
+    if (!this._contextBanner && typeof document !== 'undefined') {
+      const banner = document.createElement('div');
+      banner.setAttribute('role', 'status');
+      banner.textContent = 'GPU CONTEXT LOST · REBUILDING RENDERER';
+      banner.style.cssText = [
+        'position:fixed', 'inset-inline:0', 'top:0', 'z-index:2147483000',
+        'padding:12px 20px', 'text-align:center',
+        'font:500 12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace',
+        'letter-spacing:.16em', 'color:#ffd08a',
+        'background:rgba(4,7,12,.94)',
+        'border-bottom:1px solid rgba(224,138,61,.45)'
+      ].join(';');
+      document.body.appendChild(banner);
+      this._contextBanner = banner;
+    }
+    if (this._contextBanner) this._contextBanner.style.display = 'block';
+  }
+
+  hideContextLostBanner() {
+    if (this._contextBanner) this._contextBanner.style.display = 'none';
+  }
+
+  /**
+   * Three.js rebuilds its GL state on `webglcontextrestored`; everything the
+   * engine owns has to be rebuilt too. Stay paused while the composer and
+   * every texture are recreated so Chrome never sees a fresh burst of uploads.
+   */
+  async restoreContext() {
+    if (this.disposed || !this.renderer) return;
+    const generation = ++this._restoreGeneration;
+    this.contextLost = true;
+    this._restoring = true;
+    this.pauseAnimationLoop();
+    this.showContextLostBanner();
+    this._restoreGeneration = generation;
+    await nextFrame();
+    if (this.disposed || generation !== this._restoreGeneration) return;
+
+    this._createComposer();
+    this._applyViewport();
+    await this.loadTextures(() => {}, TEXTURE_DEFS, 0, 100);
+    if (this.disposed || generation !== this._restoreGeneration) return;
+
+    this._restoring = false;
+    this.contextLost = false;
+    this.hideContextLostBanner();
+    this.started = true;
+    this.lastFrame = performance.now();
+    this.resumeAnimationLoop();
+    if (this.callbacks.onContextRestored) this.callbacks.onContextRestored();
   }
 
   applyInitialView() {
@@ -300,22 +737,48 @@ export class AstralisEngine {
   /* ================================================================ *
    *  Textures / environment / post
    * ================================================================ */
-  resize() {
+  _effectivePixelRatio() {
+    const base = Math.min(window.devicePixelRatio || 1, MAX_PIXEL_RATIO);
+    return Math.max(0.5, base * this.renderScale);
+  }
+
+  _applyViewport() {
     if (!this.renderer) return;
     const w = window.innerWidth;
     const h = window.innerHeight;
-    this.pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
-    const pr = this.pixelRatio * this.renderScale;
+    this.pixelRatio = Math.min(window.devicePixelRatio || 1, MAX_PIXEL_RATIO);
+    const pr = this._effectivePixelRatio();
     this.renderer.setPixelRatio(pr);
     this.renderer.setSize(w, h, true);
-    this.camera.aspect = w / h;
-    this.camera.updateProjectionMatrix();
+    if (this.camera) {
+      this.camera.aspect = w / h;
+      this.camera.updateProjectionMatrix();
+    }
     if (this.composer) {
-      if (this.composer.setPixelRatio) this.composer.setPixelRatio(pr);
+      if (this.composer.setPixelRatio && this._composerPixelRatio !== pr) {
+        this.composer.setPixelRatio(pr);
+        this._composerPixelRatio = pr;
+      }
+      // composer.setSize() already forwards the drawing-buffer size to every
+      // pass (bloom included). Resizing the bloom pass again with CSS pixels
+      // would halve its mip chain and its memory accounting.
       this.composer.setSize(w, h);
     }
-    if (this.bloomPass) this.bloomPass.setSize(w, h);
     if (this.cosmos) this.cosmos.setResolution(w * pr, h * pr);
+  }
+
+  /**
+   * Window drags fire hundreds of resize events. Reallocating the composer's
+   * half-float targets on each one spikes VRAM by hundreds of megabytes, so
+   * the viewport settles once the drag pauses.
+   */
+  resize() {
+    if (!this.renderer) return;
+    window.clearTimeout(this._resizeTimer);
+    this._resizeTimer = window.setTimeout(() => {
+      this._resizeTimer = 0;
+      this._applyViewport();
+    }, 160);
   }
 
   /**
@@ -327,25 +790,15 @@ export class AstralisEngine {
     const next = Math.round(THREE.MathUtils.clamp(scale, 0.68, 1) * 100) / 100;
     if (Math.abs(next - this.renderScale) < 0.015) return;
     this.renderScale = next;
-    if (!this.renderer) return;
-    const w = window.innerWidth;
-    const h = window.innerHeight;
-    const pr = this.pixelRatio * next;
-    this.renderer.setPixelRatio(pr);
-    this.renderer.setSize(w, h, true);
-    if (this.composer) {
-      if (this.composer.setPixelRatio) this.composer.setPixelRatio(pr);
-      this.composer.setSize(w, h);
-    }
-    if (this.cosmos) this.cosmos.setResolution(w * pr, h * pr);
+    this._applyViewport();
   }
 
   setExposure(value) {
-    this.renderer.toneMappingExposure = value;
+    if (this.renderer) this.renderer.toneMappingExposure = value;
   }
 
   setBloom(value) {
-    this.bloomPass.strength = value;
+    if (this.bloomPass) this.bloomPass.strength = value;
   }
 
   /* ================================================================ *
@@ -493,8 +946,9 @@ export class AstralisEngine {
    *  Rendering
    * ================================================================ */
   animate(now) {
-    if (!this.started || this.contextLost) return;
-    requestAnimationFrame(this.animate);
+    this._rafId = 0;
+    if (!this.started || this.contextLost || this.disposed) return;
+    this._rafId = requestAnimationFrame(this.animate);
     const rawDt = (now - this.lastFrame) / 1000;
     this.lastFrame = now;
     const dt = Math.min(0.06, Math.max(0.0001, rawDt));
@@ -551,7 +1005,10 @@ export class AstralisEngine {
     this.updateMeasureRig();
     this.updateStarStreaks(dt);
 
-    if (!this.capturing) this.composer.render();
+    if (!this.capturing) {
+      if (this.composer) this.composer.render();
+      else this.renderer.render(this.scene, this.camera);
+    }
   }
 
   /* ================================================================ *
@@ -827,10 +1284,13 @@ export class AstralisEngine {
       measureMode: this.measureMode,
       trueScale: this.trueScale,
       labels: this.labelsEnabled,
-      exposure: this.renderer.toneMappingExposure,
-      bloom: this.bloomPass.strength,
+      exposure: this.renderer ? this.renderer.toneMappingExposure : 1,
+      bloom: this.bloomPass ? this.bloomPass.strength : 0,
       starCount: this.cosmos ? this.cosmos.stats.galaxyStars : 0,
-      audio: this.audio.enabled
+      audio: this.audio.enabled,
+      contextLost: Boolean(this.contextLost),
+      textureMb: this.textureMb,
+      composerType: this.composerType || null
     };
   }
 
@@ -874,17 +1334,17 @@ export class AstralisEngine {
    *  4K capture
    * ================================================================ */
   async capturePNG() {
-    if (this.capturing) return;
+    if (this.capturing || !this.renderer || this.contextLost || !this.cosmos) return;
     this.capturing = true;
     const W = 3840, H = 2160;
     const oldAspect = this.camera.aspect;
-    const oldPR = this.pixelRatio;
     let target = null;
     try {
-      // Render the frame into an offscreen 4K target and read it back. The
+      // Render the frame into a short-lived 4K target and read it back. The
       // visible canvas is never resized, so there is no HUD reflow, no bloom
       // mip explosion and no dependency on the default framebuffer surviving
-      // the async toBlob call (WebGL clears it after the JS task ends).
+      // the async toBlob call (WebGL clears it after the JS task ends with
+      // preserveDrawingBuffer:false). The target is disposed immediately.
       target = new THREE.WebGLRenderTarget(W, H, {
         minFilter: THREE.LinearFilter,
         magFilter: THREE.LinearFilter,
@@ -902,9 +1362,6 @@ export class AstralisEngine {
       const pixels = new Uint8Array(W * H * 4);
       this.renderer.readRenderTargetPixels(target, 0, 0, W, H, pixels);
       this.renderer.setRenderTarget(null);
-      this.cosmos.setResolution(window.innerWidth * oldPR * this.renderScale, window.innerHeight * oldPR * this.renderScale);
-      this.camera.aspect = oldAspect;
-      this.camera.updateProjectionMatrix();
 
       // WebGL rows run bottom-up; flip into a 2D canvas for a well-formed PNG.
       const out = document.createElement('canvas');
@@ -919,25 +1376,153 @@ export class AstralisEngine {
       }
       ctx.putImageData(image, 0, 0);
       const blob = await new Promise((resolve) => out.toBlob(resolve, 'image/png'));
+      out.width = 1;
+      out.height = 1;
       if (!blob) throw new Error('PNG encode returned no data');
-      const a = document.createElement('a');
-      const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-      a.href = URL.createObjectURL(blob);
-      a.download = `astralis_${ts}_4k.png`;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+      this._downloadBlob(blob, this._captureName('4k'));
       if (this.callbacks.onToast) this.callbacks.onToast('4K FRAME CAPTURED · 3840 × 2160 PNG');
+    } catch (error) {
+      // A 4K target needs ~66 MiB of transient VRAM. On a GPU that is already
+      // close to its budget, fall back to the visible frame instead of
+      // risking another context loss.
+      console.warn('[ASTRALIS] 4K capture unavailable · falling back to viewport PNG', error);
+      const dataUrl = this.captureFrameDataURL();
+      if (dataUrl) {
+        this._downloadDataURL(dataUrl, this._captureName('frame'));
+        if (this.callbacks.onToast) this.callbacks.onToast('FRAME CAPTURED · VIEWPORT PNG');
+      }
     } finally {
       if (target) {
         this.renderer.setRenderTarget(null);
         target.dispose();
       }
+      const pr = this._effectivePixelRatio();
       this.camera.aspect = oldAspect;
       this.camera.updateProjectionMatrix();
-      this.cosmos.setResolution(window.innerWidth * oldPR * this.renderScale, window.innerHeight * oldPR * this.renderScale);
+      this.cosmos.setResolution(window.innerWidth * pr, window.innerHeight * pr);
       this.capturing = false;
       this.audio.tick(2260, 0.04, 0.08);
     }
+  }
+
+  /**
+   * Viewport snapshot. With preserveDrawingBuffer:false the drawing buffer is
+   * discarded as soon as the task yields, so the frame has to be rendered and
+   * encoded synchronously — no extra GPU buffer is held between frames.
+   */
+  captureFrameDataURL(mime = 'image/png') {
+    if (!this.renderer || !this.scene || !this.camera || this.contextLost) return null;
+    if (this.composer) this.composer.render();
+    else this.renderer.render(this.scene, this.camera);
+    return this.canvas.toDataURL(mime);
+  }
+
+  _captureName(suffix) {
+    const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    return `astralis_${ts}_${suffix}.png`;
+  }
+
+  _downloadBlob(blob, filename) {
+    const anchor = document.createElement('a');
+    anchor.href = URL.createObjectURL(blob);
+    anchor.download = filename;
+    anchor.click();
+    window.setTimeout(() => URL.revokeObjectURL(anchor.href), 4000);
+  }
+
+  _downloadDataURL(dataUrl, filename) {
+    if (!dataUrl) return;
+    const anchor = document.createElement('a');
+    anchor.href = dataUrl;
+    anchor.download = filename;
+    anchor.click();
+  }
+
+  /* ================================================================ *
+   *  Teardown
+   * ================================================================ */
+  dispose() {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.started = false;
+    this.contextLost = true;
+    this.pauseAnimationLoop();
+    window.clearTimeout(this._resizeTimer);
+    window.removeEventListener('resize', this.resize);
+
+    if (this.canvas) {
+      if (this._onContextLost) this.canvas.removeEventListener('webglcontextlost', this._onContextLost, false);
+      if (this._onContextRestored) this.canvas.removeEventListener('webglcontextrestored', this._onContextRestored, false);
+      if (this._onContextCreationError) this.canvas.removeEventListener('webglcontextcreationerror', this._onContextCreationError, false);
+    }
+
+    if (this.cosmos) {
+      this.cosmos.dispose();
+      this.cosmos = null;
+    }
+    if (this.labelContainer) this.labelContainer.replaceChildren();
+    this.labelLayer = null;
+
+    if (this.measureLine) {
+      this.measureLine.geometry.dispose();
+      this.measureMaterial.dispose();
+      this.scene?.remove(this.measureLine);
+      this.measureLine = null;
+    }
+    for (const marker of [this.measureMarkerA, this.measureMarkerB]) {
+      if (!marker) continue;
+      if (marker.material) {
+        if (marker.material.map) marker.material.map.dispose();
+        marker.material.dispose();
+      }
+      this.scene?.remove(marker);
+    }
+    this.measureMarkerA = null;
+    this.measureMarkerB = null;
+
+    if (this.streaks) {
+      this.camera?.remove(this.streaks);
+      if (this.streakGeom) this.streakGeom.dispose();
+      if (this.streakMat) this.streakMat.dispose();
+      this.streaks = null;
+    }
+
+    if (this.composer) {
+      try { this.composer.dispose(); } catch (error) { /* already lost */ }
+      this.composer = null;
+    }
+
+    const textures = new Set(this.textures.values());
+    for (const texture of textures) texture.dispose();
+    this.textures.clear();
+    this._textureBytes.clear();
+    this.textureBytes = 0;
+
+    if (this._contextBanner) {
+      this._contextBanner.remove();
+      this._contextBanner = null;
+    }
+
+    if (this.rig && typeof this.rig.dispose === 'function') this.rig.dispose();
+    this.rig = null;
+    if (this.audio && typeof this.audio.dispose === 'function') this.audio.dispose();
+
+    if (this.renderer) {
+      this.renderer.dispose();
+      // Drop the underlying GPU context too; the canvas is about to be
+      // discarded, and leaving a 500 MB context attached is a leak.
+      if (this.renderer.forceContextLoss) this.renderer.forceContextLoss();
+      this.renderer = null;
+    }
+
+    if (this.scene) {
+      if (this.camera) this.scene.remove(this.camera);
+      this.scene.clear();
+      this.scene = null;
+    }
+    this.camera = null;
+    this._initPromise = null;
+    this._booted = false;
   }
 }
 

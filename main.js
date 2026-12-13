@@ -43,7 +43,9 @@ const state = {
   telemetryAt: 0,
   telemetryLoading: false,
   aiLoading: false,
-  aiCache: new Map()
+  aiCache: new Map(),
+  glLost: false,
+  glReloadTimer: 0
 };
 
 /* ════════════════════════════════════════════════════════════════════════ *
@@ -197,27 +199,86 @@ function dismissBoot() {
 }
 
 /**
- * Chrome composites a lost WebGL context as a white radial smear. Bring the
- * opaque boot panel back immediately and reload once; a reload loop is blocked
- * by the session timestamp so a genuinely unsupported GPU stays readable.
+ * A lost GPU context is not always fatal. The engine calls preventDefault()
+ * on the event, which asks Chrome to restore the context instead of blocking
+ * the page; three.js then rebuilds its GL state and the engine re-uploads
+ * every texture one at a time. The boot panel doubles as a readable recovery
+ * surface, and a reload is only forced if the browser never restores.
  */
+function scheduleContextReload(delay = 15000) {
+  window.clearTimeout(state.glReloadTimer);
+  state.glReloadTimer = window.setTimeout(() => {
+    if (!state.glLost) return;
+    // A restore that is still re-uploading textures is healthy progress, not
+    // a hang; only fall back to a reload once it has actually stalled.
+    if (engine._restoring) {
+      scheduleContextReload(6000);
+      return;
+    }
+    let last = 0;
+    try { last = Number(window.sessionStorage.getItem('astralis.glLostAt') || 0); } catch (error) { last = 0; }
+    // Never trap a genuinely unsupported GPU in a reload loop.
+    if (Date.now() - last < 30000) {
+      const status = $('boot-status');
+      if (status) status.textContent = 'OBSERVATORY PAUSED · RELOAD THE PAGE TO RESUME';
+      return;
+    }
+    try { window.sessionStorage.setItem('astralis.glLostAt', String(Date.now())); } catch (error) { /* storage blocked */ }
+    window.location.reload();
+  }, delay);
+}
+
+function cancelContextReload() {
+  window.clearTimeout(state.glReloadTimer);
+  state.glReloadTimer = 0;
+}
+
 function showContextLost() {
+  state.glLost = true;
   const boot = $('boot');
   if (boot) {
     boot.hidden = false;
     boot.classList.remove('is-done');
   }
-  setBootProgress(0, 'GPU CONTEXT LOST — RECOVERING RENDERER');
+  setBootProgress(0, 'GPU CONTEXT LOST · REBUILDING RENDERER');
   const status = $('boot-status');
-  if (status) status.textContent = 'OBSERVATORY OFFLINE · WEBGL CONTEXT LOST';
-  let last = 0;
-  try { last = Number(window.sessionStorage.getItem('astralis.glLostAt') || 0); } catch (error) { last = 0; }
-  if (Date.now() - last > 30000) {
-    try { window.sessionStorage.setItem('astralis.glLostAt', String(Date.now())); } catch (error) { /* storage blocked */ }
-    window.setTimeout(() => window.location.reload(), 1200);
-  } else if (status) {
-    status.textContent = 'OBSERVATORY PAUSED · RELOAD THE PAGE TO RESUME';
+  if (status) status.textContent = 'OBSERVATORY PAUSED · WAITING FOR THE GPU TO RESTORE THE CONTEXT';
+  scheduleContextReload();
+}
+
+function showContextRestoreStart() {
+  cancelContextReload();
+  setBootProgress(4, 'GPU CONTEXT RESTORED · REBUILDING TEXTURES');
+  const status = $('boot-status');
+  if (status) status.textContent = 'OBSERVATORY RECOVERING · RE-UPLOADING TEXTURES SEQUENTIALLY';
+}
+
+function showContextRestored() {
+  state.glLost = false;
+  cancelContextReload();
+  setBootProgress(100, 'Observatory online');
+  const status = $('boot-status');
+  if (status) status.textContent = 'OBSERVATORY ONLINE · GPU CONTEXT RESTORED';
+  const boot = $('boot');
+  if (boot) {
+    boot.classList.add('is-done');
+    window.setTimeout(() => { boot.hidden = true; }, 900);
   }
+  toast('GPU CONTEXT RESTORED · TEXTURES RE-UPLOADED · RENDERER ONLINE', 4200);
+}
+
+function showContextRestoreFailed(error) {
+  console.error('[ASTRALIS] context restore failed', error);
+  state.glLost = true;
+  const boot = $('boot');
+  if (boot) {
+    boot.hidden = false;
+    boot.classList.remove('is-done');
+  }
+  setBootProgress(0, 'GPU CONTEXT LOST · MANUAL RELOAD REQUIRED');
+  const status = $('boot-status');
+  if (status) status.textContent = 'OBSERVATORY OFFLINE · RELOAD THE PAGE TO REBUILD THE GPU CONTEXT';
+  scheduleContextReload(5000);
 }
 
 /* ════════════════════════════════════════════════════════════════════════ *
@@ -237,6 +298,9 @@ const engine = new AstralisEngine({
     },
     onScaleChange: (index) => setScaleUI(index),
     onContextLost: showContextLost,
+    onContextRestoreStart: showContextRestoreStart,
+    onContextRestored: showContextRestored,
+    onContextRestoreFailed: showContextRestoreFailed,
     onModeChange: (mode) => {
       const btn = $('btn-orbit');
       if (btn) {
@@ -1222,12 +1286,28 @@ $('scene').addEventListener('wheel', () => { if (state.tour) stopTour(true); }, 
 async function start() {
   try {
     await engine.init((pct, message) => setBootProgress(pct, message));
+    state.glLost = false;
     setBootProgress(100, 'Observatory online');
     if (engine.selectedId) applySelection(engine.selectedId, { pulse: false });
     syncRateButtons(engine.timeRate);
     refreshClock();
     startLiveFeed();
     window.setInterval(refreshClock, 250);
+    if (engine.debug) {
+      console.info(
+        `[ASTRALIS] renderer ready · composer ${engine.composerType} · ` +
+        `pixel ratio ${engine._effectivePixelRatio().toFixed(2)} · ` +
+        `MAX_TEXTURE_SIZE ${engine.maxTextureSize}`
+      );
+      engine.whenIdle().then(() => {
+        const snap = engine.getSnapshot();
+        console.info(
+          `[ASTRALIS] texture residency ≈ ${snap.textureMb} MiB · ` +
+          `${engine.renderer?.info.memory.textures} textures · ` +
+          `${engine.renderer?.info.memory.geometries} geometries`
+        );
+      });
+    }
   } catch (error) {
     setBootProgress(0, 'INITIALISATION FAILED — WEBGL2 OR TEXTURE ACCESS UNAVAILABLE');
     const status = $('boot-status');
