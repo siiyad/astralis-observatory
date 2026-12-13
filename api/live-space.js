@@ -12,7 +12,11 @@
  *
  * Every upstream request has a hard 5 s abort budget and a graceful failure
  * path, so a dead feed can never take the observatory offline.
+ *
+ * The AI prompt is always grounded in the server's real UTC instant and the
+ * true subsolar point, computed from the same JPL ephemeris the client uses.
  */
+import { solarEphemeris, moonPhase, worldContextString } from '../cosmos/ephemeris.js';
 
 const TELEMETRY_TTL_MS = 60_000;
 const AI_TTL_MS = 45_000;
@@ -24,6 +28,8 @@ const KP_URL = 'https://services.swpc.noaa.gov/products/noaa-planetary-k-index.j
 // current 1-minute DSCOVR/ACE solar-wind speed product.
 const SOLAR_WIND_URL = 'https://services.swpc.noaa.gov/products/summary/solar-wind-speed.json';
 const NEWS_URL = 'https://api.spaceflightnewsapi.net/v4/articles/?limit=6';
+// Public mirror of Open Notify's astros feed (the original only serves HTTP).
+const PEOPLE_URL = 'https://corquaid.github.io/international-space-station-APIs/JSON/people-in-space.json';
 const GEMINI_URL = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent';
 const NVIDIA_URL = 'https://integrate.api.nvidia.com/v1/chat/completions';
 
@@ -186,6 +192,44 @@ function normalizeNews(raw) {
   })).filter((item) => item.title && item.url);
 }
 
+function normalizePeople(raw) {
+  if (!raw || !Array.isArray(raw.people)) return null;
+  const people = raw.people.slice(0, 24).map((person) => ({
+    name: String(person?.name || 'Unnamed crew member').slice(0, 80),
+    agency: String(person?.agency || '').slice(0, 40),
+    spacecraft: String(person?.spacecraft || '').slice(0, 48),
+    country: String(person?.country || '').slice(0, 40),
+    iss: Boolean(person?.iss),
+    daysInSpace: Number.isFinite(Number(person?.days_in_space)) ? Number(person.days_in_space) : null,
+    url: person?.url ? String(person.url).slice(0, 300) : null
+  }));
+  const number = Number(raw.number);
+  return {
+    number: Number.isFinite(number) && number >= 0 ? number : people.length,
+    people,
+    source: 'Open Notify mirror · crewed spacecraft'
+  };
+}
+
+/** Real UTC, true subsolar point and lunar phase, computed server-side. */
+function astronomyNow(date = new Date()) {
+  const sun = solarEphemeris(date);
+  const moon = moonPhase(date);
+  return {
+    utc: date.toISOString(),
+    subsolar: {
+      lat: Number(sun.lat.toFixed(4)),
+      lon: Number(sun.lon.toFixed(4))
+    },
+    declinationDeg: Number(sun.declinationDeg.toFixed(4)),
+    equationOfTimeMin: Number(sun.equationOfTimeMin.toFixed(2)),
+    moon: {
+      illumination: Number(moon.illumination.toFixed(4)),
+      phase: moon.phase
+    }
+  };
+}
+
 /* ------------------------------------------------------------------ *
  *  GET — live telemetry
  * ------------------------------------------------------------------ */
@@ -194,25 +238,30 @@ async function loadTelemetry() {
     fetchJson(ISS_URL),
     fetchJson(KP_URL),
     fetchJson(SOLAR_WIND_URL),
-    fetchJson(NEWS_URL)
+    fetchJson(NEWS_URL),
+    fetchJson(PEOPLE_URL)
   ]);
-  const [issResult, kpResult, windResult, newsResult] = jobs;
+  const [issResult, kpResult, windResult, newsResult, peopleResult] = jobs;
   const errors = [];
   if (issResult.status === 'rejected') errors.push(`ISS: ${issResult.reason?.message || 'unavailable'}`);
   if (kpResult.status === 'rejected') errors.push(`KP: ${kpResult.reason?.message || 'unavailable'}`);
   if (windResult.status === 'rejected') errors.push(`SOLAR WIND: ${windResult.reason?.message || 'unavailable'}`);
   if (newsResult.status === 'rejected') errors.push(`NEWS: ${newsResult.reason?.message || 'unavailable'}`);
+  if (peopleResult.status === 'rejected') errors.push(`CREW: ${peopleResult.reason?.message || 'unavailable'}`);
 
   const previous = telemetryCache.payload;
   const iss = issResult.status === 'fulfilled' ? normalizeIss(issResult.value) : previous?.iss || null;
   const kp = kpResult.status === 'fulfilled' ? normalizeKp(kpResult.value) : previous?.weather?.kp || null;
   const wind = windResult.status === 'fulfilled' ? normalizeSolarWind(windResult.value) : previous?.weather?.solarWind || null;
   const news = newsResult.status === 'fulfilled' ? normalizeNews(newsResult.value) : previous?.news || [];
+  const humans = peopleResult.status === 'fulfilled' ? normalizePeople(peopleResult.value) : previous?.humans || null;
 
   return {
     ok: true,
     updatedAt: new Date().toISOString(),
+    astronomy: astronomyNow(),
     iss,
+    humans,
     weather: {
       kp,
       solarWind: wind,
@@ -255,9 +304,11 @@ function buildPrompt({ query, targetName, telemetry }) {
     'Answer with verifiable, current astronomy facts. Prefer NASA, ESA, JPL, NOAA and peer-reviewed sources.',
     'Keep the briefing under 150 words, in 2 short paragraphs maximum. No markdown headings, no hype.',
     'If the live context contains a value, use it. If you are unsure, say what is known and what is not.',
+    'Treat the UTC and subsolar values below as ground truth for "now"; never invent a different current time.',
     '',
     `TARGET: ${target}`,
     question ? `OBSERVER QUESTION: ${question}` : 'TASK: Give a fresh, live scientific briefing on this target, including any real recent discovery or mission update.',
+    `LIVE WORLD CONTEXT (server-computed):\n${worldContextString(new Date())}`,
     weather ? `LIVE TELEMETRY CONTEXT: ${weather}` : ''
   ];
   return lines.filter(Boolean).join('\n');

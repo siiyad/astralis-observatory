@@ -3,10 +3,9 @@
  *
  *   node scripts/dev-server.js
  *
- * Serves the static observatory with correct MIME types and mounts
- * ./api/live-space.js on /api/live-space exactly as Vercel does. Reads
- * .env / .env.local with a tiny built-in parser — no npm packages, no
- * build step, no frontend bundler.
+ * Serves the static observatory with correct MIME types and mounts every
+ * ./api/*.js handler exactly as Vercel does. Reads .env / .env.local with a
+ * tiny built-in parser — no npm packages, no build step, no frontend bundler.
  */
 import http from 'node:http';
 import fs from 'node:fs';
@@ -90,16 +89,21 @@ function cacheControlFor(extname, pathname) {
 /* ------------------------------------------------------------------ *
  *  API bridge — mount the Vercel handler unchanged
  * ------------------------------------------------------------------ */
-let apiHandlerPromise = null;
-function getApiHandler() {
-  if (!apiHandlerPromise) {
-    apiHandlerPromise = import(pathToFileURL(path.join(ROOT, 'api', 'live-space.js')).href)
-      .then((mod) => {
-        if (typeof mod.default !== 'function') throw new Error('api/live-space.js has no default export');
-        return mod.default;
-      });
+const apiHandlers = new Map();
+function getApiHandler(name) {
+  if (!/^[a-z0-9-]+$/i.test(name)) return Promise.reject(new Error('Invalid API route'));
+  if (!apiHandlers.has(name)) {
+    const file = path.join(ROOT, 'api', `${name}.js`);
+    const promise = import(pathToFileURL(file).href).then((mod) => {
+      if (typeof mod.default !== 'function') throw new Error(`api/${name}.js has no default export`);
+      return mod.default;
+    });
+    // Cache the promise; a broken import is evicted so the next request can
+    // pick up a fixed file without restarting the dev server.
+    promise.catch(() => apiHandlers.delete(name));
+    apiHandlers.set(name, promise);
   }
-  return apiHandlerPromise;
+  return apiHandlers.get(name);
 }
 
 function createResShim(res) {
@@ -152,7 +156,7 @@ function readBody(req, limit = 1_000_000) {
   });
 }
 
-async function handleApi(req, res, url) {
+async function handleApi(req, res, url, name) {
   const query = Object.fromEntries(url.searchParams.entries());
   let body;
   if (req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH') {
@@ -166,13 +170,13 @@ async function handleApi(req, res, url) {
   const reqShim = Object.assign(req, { query, body });
   const resShim = createResShim(res);
   try {
-    const handler = await getApiHandler();
+    const handler = await getApiHandler(name);
     await handler(reqShim, resShim);
     if (!resShim.headersSent) {
       resShim.status(204).end();
     }
   } catch (error) {
-    console.error('[ASTRALIS] /api/live-space crashed:', error);
+    console.error(`[ASTRALIS] /api/${name} crashed:`, error);
     if (!resShim.headersSent) {
       resShim.status(500).json({
         ok: false,
@@ -241,8 +245,9 @@ const server = http.createServer(async (req, res) => {
   });
 
   try {
-    if (url.pathname === '/api/live-space' || url.pathname === '/api/live-space/') {
-      return await handleApi(req, res, url);
+    const apiMatch = /^\/api\/([a-z0-9-]+)\/?$/i.exec(url.pathname);
+    if (apiMatch) {
+      return await handleApi(req, res, url, apiMatch[1]);
     }
     if (url.pathname === '/api' || url.pathname.startsWith('/api/')) {
       res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -290,7 +295,7 @@ server.listen(PORT, HOST, () => {
   console.log('  ASTRALIS OBSERVATORY — local runtime');
   console.log(`  http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`);
   console.log(`  static root : ${ROOT}`);
-  console.log(`  live API    : /api/live-space`);
+  console.log(`  live API    : /api/live-space · /api/nasa-media`);
   console.log(`  AI provider : ${ai.length ? ai.join(' → ') : 'offline (add keys to .env)'}`);
   console.log('');
 });

@@ -1,24 +1,26 @@
 # ASTRALIS Observatory
 
-A living, real-time 3D observatory that spans the Solar System, the stellar neighbourhood, the Milky Way and the observable cosmic web. Built with zero frontend build tooling: HTML, CSS and ES modules running Three.js from a jsDelivr import map.
+A zero-login, real-time 3D view of the observable universe. Five scales — Earth orbit, the Solar System, the stellar neighbourhood, the Milky Way and the cosmic web — rendered with Three.js, computed from JPL ephemerides, and wrapped in a NASA/JPL-style editorial interface.
 
-## What it does
+Pure HTML, CSS and ES modules. No framework, no bundler, no build step, no tracking.
 
-- **Four scales in one scene** — Solar System, interstellar neighbourhood, Milky Way and cosmic web, with an animated camera rig, object search and true-scale interpolation.
-- **Living cosmos** — solar granulation and looping prominences, a 6,000-particle solar wind, Halley's coma and anti-solar ion/dust tails, Earth's 8K day/night maps, cloud shell, aurora shader and live ISS ground track, drifting nebulae, Oort haze, differential galaxy rotation, H-II nurseries, Sgr A* accretion disk and polar jets, and flowing cosmic-web filaments.
-- **Floating instrument UI** — auto-height target inspector, 42 px transport pill, screen-space label decluttering, orbital-path fading near a locked planet, and a collapsible live feed.
-- **Live space intelligence** — ISS position, NOAA SWPC solar wind and Kp index, Spaceflight News headlines, and grounded AI briefings through Gemini 2.5 Flash with an NVIDIA NIM fallback.
-- **Server-side keys only** — the browser never receives `GEMINI_API_KEY` or `NVIDIA_API_KEY`; all AI traffic goes through `/api/live-space`.
+## What is real in here
+
+- **The terminator.** Earth's day–night line is recomputed every frame from the true subsolar point for the current UTC instant, not baked into a texture. Click the globe to resolve any latitude and longitude.
+- **The ephemeris.** Planet and Moon positions come from JPL's approximate J2000 Keplerian elements solved in the browser. Satellite orbits use live ISS telemetry when the feed is healthy and a physical fallback propagation when it is not.
+- **The catalogue.** Planets, moons, the ISS, Hubble, JWST, GPS, Starlink, Voyager, all six Apollo landing sites, Chandrayaan-3, twelve Moonwalkers, nearby stars, exoplanets, nebulae, galaxies, superclusters and the Boötes Void.
+- **The live layer.** ISS latitude/longitude/altitude/velocity, NOAA SWPC Kp and solar-wind speed, crew currently in space, and Spaceflight News headlines, cached for 60 seconds at the edge.
+- **The AI briefing.** Gemini 2.5 Flash with Google Search grounding, and an NVIDIA NIM fallback. The API key stays on the server, and the prompt is injected with the server's real UTC instant, subsolar point and lunar phase.
 
 ## Run locally
 
-Requires Node.js 22.x. There are no npm dependencies.
+Node.js 20 or newer. There are no npm dependencies.
 
 ```powershell
 npm run dev
 ```
 
-Open <http://127.0.0.1:3000>. The telemetry feed works with no keys. To enable AI briefings, copy `.env.example` to `.env` and fill in either key:
+Open <http://127.0.0.1:3000>. The telemetry and NASA photo feeds work with no keys. To enable AI briefings, copy `.env.example` to `.env` and set either provider:
 
 ```ini
 GEMINI_API_KEY=
@@ -26,43 +28,60 @@ NVIDIA_API_KEY=
 NVIDIA_MODEL=meta/llama-3.3-70b-instruct
 ```
 
-With neither key present, AI requests return a clean offline notice instead of failing.
+With neither key the observatory still runs; the AI bar returns a clean offline notice.
+
+```powershell
+npm run check
+```
+
+runs `node --check` over every shipped module.
 
 ## Deploy to Vercel
 
-Import the repository into Vercel. Vercel serves the frontend statically from its CDN and deploys `api/live-space.js` as a serverless function with a 30-second budget. `scripts/dev-server.js` is local-only and is never used as a deployment entrypoint. Add `GEMINI_API_KEY`, `NVIDIA_API_KEY` and optionally `NVIDIA_MODEL` in **Project → Settings → Environment Variables**, then redeploy.
+Import the repository and keep the framework preset on **Other** with empty build and output settings. Vercel serves the static files from its CDN and deploys `api/live-space.js` and `api/nasa-media.js` as Node serverless functions. There is deliberately no root `server.js`, `index.js` or `start` script, so no stale start command can shadow the static deployment.
 
-If the project was imported before this layout change, open **Settings → Build & Development Settings**, set **Framework Preset** to **Other**, leave **Build Command** and **Output Directory** empty, clear any **Start Command** override, and redeploy. The root `server.js` no longer exists, so a stale start command is the usual cause of a 500 `FUNCTION_INVOCATION_FAILED` on the deployment URL.
+Add `GEMINI_API_KEY`, `NVIDIA_API_KEY` and optionally `NVIDIA_MODEL` in **Project → Settings → Environment Variables**. Nothing secret is exposed to the browser.
 
-The handler exposes:
+Routes:
 
-- `GET /api/live-space?mode=telemetry` — cached ISS, NOAA space-weather and news payloads (60-second edge cache).
-- `POST /api/live-space` — `{ "query": "...", "targetName": "...", "telemetry": { ... } }` returns a grounded briefing or the offline notice.
-- `GET /api/live-space?mode=health` — provider availability without exposing key values.
+- `GET /api/live-space?mode=telemetry` — ISS, crew-in-space, NOAA space weather and news (60s edge cache).
+- `POST /api/live-space` — `{ query, targetName, telemetry }` returns a grounded briefing, grounded in the server's UTC/subsolar context.
+- `GET /api/live-space?mode=health` — provider availability, never key values.
+- `GET /api/nasa-media?q=Saturn` — four public-domain NASA Image Library stills for a dossier.
+
+`vercel.json` only sets an immutable cache header on `/textures/*`.
 
 ## Controls
 
-- Drag to orbit, scroll to zoom, click a body or label to inspect it.
-- `[ TRACK ]` follows the selected object; `[ MEASURE ]` resolves the distance between two targets.
-- Transport pill: pause/resume, real time, 1 day/s, 30 days/s, 1 year/s, reverse and jump to now.
-- `LIVE` opens the ISS / space-weather / news slide-over; `[ LOCATE ISS ON EARTH ]` frames the station above Earth.
+- Drag to orbit, scroll or pinch to zoom, click any object or label to open its dossier.
+- `⌘K` / `Ctrl+K` or `/` opens the catalogue search.
+- `1`–`5` switch scales. `←` `→` step through them.
+- `V` enters flight mode: `W`/`S` throttle, `A`/`D` yaw, mouse look, `Q`/`E` roll, `Shift` boost, `R` autopilot. Mobile gets a throttle slider and autopilot button.
+- `F` fullscreen, `H` zen mode, `Esc` closes the open panel or drawer.
 
 ## Project layout
 
 ```
-index.html            observatory shell and overlays
-main.js               UI orchestration, telemetry, transport, feed
-style.css             instrument styling and responsive layout
-engine.js             renderer, camera rig, picking, capture, resolution governor
-shaders.js            29 GLSL materials and effects
-ephemeris.js          J2000 Keplerian elements and catalogue
-cosmos/               solar, stellar, galactic and cosmic-web layers
-engine/               labels, camera rig and procedural audio
-api/live-space.js     Vercel serverless handler
-scripts/dev-server.js zero-dependency local server and API bridge
-textures/             cached planetary and sky imagery
+index.html              observatory shell, labels layer and all overlays
+main.js                 application wiring, live telemetry and progressive boot
+style.css               editorial interface and responsive layouts
+engine/quality.js       AUTO/LOW/MED/HIGH/ULTRA budgets and GPU detection
+engine/texture-manager.js progressive, tier-sized texture streaming
+engine/engine.js        renderer, composer, picking, focus, flight camera
+engine/labels.js        DOM label field with collision rejection
+engine/spaceship.js     procedural ship and arcade flight model
+cosmos/ephemeris.js     J2000 Keplerian math and the stable catalogue surface
+cosmos/encyclopedia.js  satellites, lunar sites, Moonwalkers, questions
+cosmos/deep-sky.js      stars, exoplanets, nebulae, galaxies, structures
+cosmos/layers/          one factory per scale
+cosmos/shaders.js       guarded GLSL for Earth, Sun, nebulae, galaxies, jets
+api/live-space.js       telemetry + Gemini/NVIDIA handler
+api/nasa-media.js       NASA Image Library proxy
+scripts/dev-server.js   zero-dependency static server and API bridge
+scripts/check.js        node --check gate for every module
+textures/               planetary and sky imagery, unchanged and preserved
 ```
 
-## Texture provenance
+## Data and imagery
 
-Planetary and sky textures are downloaded by `download-textures.ps1` from [Solar System Scope](https://www.solarsystemscope.com/textures/) and the Three.js example texture set. Refer to that script for the exact source of each file. All ephemeris positions derive from the JPL J2000 Keplerian solution.
+Planetary positions use JPL's *Keplerian Elements for Approximate Positions of the Major Planets*. Deep-sky coordinates are J2000 RA/Dec with published distances. Live telemetry comes from wheretheiss.at, NOAA SWPC and Spaceflight News; crew data from the public Open Notify mirror; photography from the NASA Image and Video Library. Planetary textures are from the Solar System Scope / Three.js example sets. ASTRALIS is an independent interface and is not affiliated with NASA.
