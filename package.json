@@ -7,8 +7,5 @@
   "scripts": {
     "dev": "node scripts/dev-server.js",
     "check": "node --check api/live-space.js && node --check scripts/dev-server.js && node --check ephemeris.js && node --check shaders.js && node --check cosmos-layers.js && node --check cosmos/common.js && node --check cosmos/solar.js && node --check cosmos/stellar.js && node --check cosmos/galactic.js && node --check cosmos/cosmic.js && node --check engine.js && node --check engine/labels.js && node --check engine/camera-rig.js && node --check engine/audio.js && node --check main.js"
-  },
-  "engines": {
-    "node": "22.x"
   }
 }

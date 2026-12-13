@@ -196,6 +196,30 @@ function dismissBoot() {
   }, 520);
 }
 
+/**
+ * Chrome composites a lost WebGL context as a white radial smear. Bring the
+ * opaque boot panel back immediately and reload once; a reload loop is blocked
+ * by the session timestamp so a genuinely unsupported GPU stays readable.
+ */
+function showContextLost() {
+  const boot = $('boot');
+  if (boot) {
+    boot.hidden = false;
+    boot.classList.remove('is-done');
+  }
+  setBootProgress(0, 'GPU CONTEXT LOST — RECOVERING RENDERER');
+  const status = $('boot-status');
+  if (status) status.textContent = 'OBSERVATORY OFFLINE · WEBGL CONTEXT LOST';
+  let last = 0;
+  try { last = Number(window.sessionStorage.getItem('astralis.glLostAt') || 0); } catch (error) { last = 0; }
+  if (Date.now() - last > 30000) {
+    try { window.sessionStorage.setItem('astralis.glLostAt', String(Date.now())); } catch (error) { /* storage blocked */ }
+    window.setTimeout(() => window.location.reload(), 1200);
+  } else if (status) {
+    status.textContent = 'OBSERVATORY PAUSED · RELOAD THE PAGE TO RESUME';
+  }
+}
+
 /* ════════════════════════════════════════════════════════════════════════ *
  *  Engine creation
  * ════════════════════════════════════════════════════════════════════════ */
@@ -212,6 +236,7 @@ const engine = new AstralisEngine({
       }, 900);
     },
     onScaleChange: (index) => setScaleUI(index),
+    onContextLost: showContextLost,
     onModeChange: (mode) => {
       const btn = $('btn-orbit');
       if (btn) {

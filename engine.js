@@ -18,6 +18,13 @@ import {
 } from './ephemeris.js';
 import { glowSprite } from './cosmos/common.js';
 
+/* 8K equirectangular maps decode to ~128 MiB each in VRAM (plus mipmaps).
+ * Six of them exhausted mid-range GPUs and caused CONTEXT_LOST_WEBGL, which
+ * Chrome composites as a white radial blob until the page reloads. Capping
+ * every texture at 4K cuts the resident set by roughly 75% with no visible
+ * loss: the closest Earth view renders the globe ~250 px wide. */
+const MAX_TEXTURE_EDGE = 4096;
+
 const TEXTURE_DEFS = [
   { name: '4k_stars_milky_way.jpg', srgb: true },
   { name: '8k_sun.jpg', srgb: true },
@@ -38,6 +45,20 @@ const TEXTURE_DEFS = [
   { name: '2k_uranus.jpg', srgb: true },
   { name: '2k_neptune.jpg', srgb: true }
 ];
+
+function fitTextureImage(image, maxEdge = MAX_TEXTURE_EDGE) {
+  const w = image?.width || image?.naturalWidth || 0;
+  const h = image?.height || image?.naturalHeight || 0;
+  if (!w || !h || Math.max(w, h) <= maxEdge) return image;
+  const ratio = maxEdge / Math.max(w, h);
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(w * ratio));
+  canvas.height = Math.max(1, Math.round(h * ratio));
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return image;
+  ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+  return canvas;
+}
 
 const C = 299792.458;
 const FOCUS_RADIUS = {
@@ -118,12 +139,28 @@ export class AstralisEngine {
     this.renderer.setPixelRatio(this.pixelRatio * this.renderScale);
     this.renderer.setSize(window.innerWidth, window.innerHeight);
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.05;
+    // Exposure above 1.0 pushed the Sun and city lights past the bloom
+    // threshold; 1.0 keeps Earth crisp against a deep, near-black sky.
+    this.renderer.toneMappingExposure = 1.0;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-    this.renderer.setClearColor(0x030508, 1);
+    this.renderer.setClearColor(0x02040a, 1);
+
+    // A lost GPU context is not a shader bug, but Chrome leaves the canvas
+    // showing a white radial smear. Trap it, stop the render loop and surface
+    // a dark, readable recovery state instead of the whiteout.
+    this.canvas.addEventListener('webglcontextlost', (event) => {
+      event.preventDefault();
+      this.contextLost = true;
+      this.started = false;
+      if (this.callbacks.onContextLost) this.callbacks.onContextLost();
+    }, false);
+    this.canvas.addEventListener('webglcontextrestored', () => {
+      this.contextLost = true;
+      window.location.reload();
+    }, false);
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x030508);
+    this.scene.background = new THREE.Color(0x02040a);
     this.camera = new THREE.PerspectiveCamera(
       42, window.innerWidth / window.innerHeight, 0.01, 1.0e7
     );
@@ -133,8 +170,11 @@ export class AstralisEngine {
     this.composer = new EffectComposer(this.renderer);
     if (this.composer.setPixelRatio) this.composer.setPixelRatio(this.pixelRatio);
     this.renderPass = new RenderPass(this.scene, this.camera);
+    // Strength/radius/threshold: only genuine HDR highlights (Sun, beacons)
+    // bloom; the diffuse scene stays below 0.92 so a single frame cannot be
+    // washed out by additive particle overdraw.
     this.bloomPass = new UnrealBloomPass(
-      new THREE.Vector2(window.innerWidth, window.innerHeight), 0.45, 0.4, 0.88
+      new THREE.Vector2(window.innerWidth, window.innerHeight), 0.35, 0.35, 0.92
     );
     this.outputPass = new OutputPass();
     this.composer.addPass(this.renderPass);
@@ -204,6 +244,12 @@ export class AstralisEngine {
         loader.load(
           `./textures/${def.name}`,
           (texture) => {
+            const source = texture.image;
+            const fitted = fitTextureImage(source);
+            if (fitted !== source) {
+              texture.image = fitted;
+              texture.needsUpdate = true;
+            }
             texture.colorSpace = def.srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
             texture.anisotropy = maxAniso;
             texture.wrapS = THREE.RepeatWrapping;
@@ -447,7 +493,7 @@ export class AstralisEngine {
    *  Rendering
    * ================================================================ */
   animate(now) {
-    if (!this.started) return;
+    if (!this.started || this.contextLost) return;
     requestAnimationFrame(this.animate);
     const rawDt = (now - this.lastFrame) / 1000;
     this.lastFrame = now;

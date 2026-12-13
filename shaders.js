@@ -100,10 +100,16 @@ float ridged(vec3 p) {
  * NaN/Inf pixels that UnrealBloomPass would smear across the frame.
  */
 export const SAFE_MATH = /* glsl */`
+float astSq(float x) { return x * x; }
 float astSafeDenom(float x) { return max(abs(x), 1e-5); }
 vec3 astNormalize(vec3 v) { return v / max(length(v), 1e-5); }
-vec3 astSafeColor(vec3 c) { return clamp(c, vec3(0.0), vec3(2.5)); }
+// HDR values above 2.5 are the only ones UnrealBloomPass can smear across the
+// frame, so every custom shader exits through these caps instead of raw vec4.
+vec3 astSafeColor(vec3 c) { return min(max(c, vec3(0.0)), vec3(2.5)); }
 float astSafeAlpha(float a) { return clamp(a, 0.0, 1.0); }
+// Additive point sprites must vanish before they can fill the viewport.
+float astNearFade(float dist) { return smoothstep(0.35, 2.0, dist); }
+vec4 astOutput(vec3 c, float a) { return vec4(astSafeColor(c), astSafeAlpha(a)); }
 `;
 
 /* ================================================================== *
@@ -112,6 +118,7 @@ float astSafeAlpha(float a) { return clamp(a, 0.0, 1.0); }
 export const earthVertexShader = /* glsl */`
 #include <common>
 #include <logdepthbuf_pars_vertex>
+${SAFE_MATH}
 varying vec2 vUv;
 varying vec3 vNormalW;
 varying vec3 vPosW;
@@ -121,10 +128,10 @@ void main() {
   vUv = uv;
   vec4 worldPosition = modelMatrix * vec4(position, 1.0);
   vPosW = worldPosition.xyz;
-  vNormalW = normalize(mat3(modelMatrix) * normal);
+  vNormalW = astNormalize(mat3(modelMatrix) * normal);
   vec3 up = abs(vNormalW.y) > 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0);
-  vec3 tangent = normalize(cross(up, vNormalW));
-  vec3 bitangent = normalize(cross(vNormalW, tangent));
+  vec3 tangent = astNormalize(cross(up, vNormalW));
+  vec3 bitangent = astNormalize(cross(vNormalW, tangent));
   vTBN = mat3(tangent, bitangent, vNormalW);
   gl_Position = projectionMatrix * viewMatrix * worldPosition;
   #include <logdepthbuf_vertex>
@@ -134,6 +141,7 @@ void main() {
 export const earthFragmentShader = /* glsl */`
 #include <common>
 #include <logdepthbuf_pars_fragment>
+${SAFE_MATH}
 uniform sampler2D uDayMap;
 uniform sampler2D uNightMap;
 uniform sampler2D uNormalMap;
@@ -156,11 +164,11 @@ void main() {
 
   vec3 sampleNormal = texture2D(uNormalMap, vUv).xyz * 2.0 - 1.0;
   sampleNormal.xy *= uRelief;
-  sampleNormal = normalize(sampleNormal);
-  vec3 N = normalize(vTBN * sampleNormal);
-  vec3 geoN = normalize(vNormalW);
-  vec3 L = normalize(uSunDirection);
-  vec3 V = normalize(cameraPosition - vPosW);
+  sampleNormal = astNormalize(sampleNormal);
+  vec3 N = astNormalize(vTBN * sampleNormal);
+  vec3 geoN = astNormalize(vNormalW);
+  vec3 L = astNormalize(uSunDirection);
+  vec3 V = astNormalize(cameraPosition - vPosW);
   float ndl = dot(geoN, L);
   float reliefLight = max(dot(N, L), 0.0);
 
@@ -174,9 +182,9 @@ void main() {
   // Ocean-only specular glint. The supplied LUT is a land mask:
   // white = continents, black = water, so invert it for the ocean lobe.
   float ocean = 1.0 - smoothstep(0.18, 0.74, texture2D(uSpecularMap, vUv).r);
-  vec3 H = normalize(L + V);
-  float specBase = pow(max(dot(N, H), 0.0), 220.0);
-  float specWide = pow(max(dot(N, H), 0.0), 26.0) * 0.16;
+  vec3 H = astNormalize(L + V);
+  float specBase = pow(clamp(dot(N, H), 0.0, 1.0), 220.0);
+  float specWide = pow(clamp(dot(N, H), 0.0, 1.0), 26.0) * 0.16;
   float glint = (specBase + specWide) * ocean * smoothstep(0.015, 0.16, ndl) * uSpecularIntensity;
 
   // Cloud deck shadow, offset slightly by solar azimuth so relief reads.
@@ -189,9 +197,9 @@ void main() {
   vec3 color = dayColor * max(diffuse, 0.0) * cloudShadow * 0.985;
 
   // Warm Rayleigh/ozone twilight band hugging the terminator.
-  float terminator = exp(-pow(ndl / 0.145, 2.0));
+  float terminator = exp(-astSq(ndl / 0.145));
   vec3 twilight = vec3(1.0, 0.34, 0.07) * terminator * 0.30;
-  twilight += vec3(0.86, 0.26, 0.12) * exp(-pow((ndl - 0.18) / 0.22, 2.0)) * 0.055;
+  twilight += vec3(0.86, 0.26, 0.12) * exp(-astSq((ndl - 0.18) / 0.22)) * 0.055;
   color += dayColor * twilight;
 
   // Faint airglow / ambient earthshine on the night hemisphere.
@@ -203,7 +211,7 @@ void main() {
   float cityNoise = 1.0 - cloud * 0.62;
   float cityLuma = max(max(nightColor.r, nightColor.g), nightColor.b);
   float cityMask = smoothstep(0.015, 0.34, cityLuma);
-  vec3 city = pow(max(nightColor, vec3(0.0)), vec3(0.88));
+  vec3 city = pow(clamp(nightColor, vec3(0.0), vec3(1.0)), vec3(0.88));
   city *= vec3(1.18, 0.80, 0.40);
   city *= (0.30 + cityMask * 1.65) * nightMask * cityNoise * uNightIntensity;
   city += vec3(0.95, 0.55, 0.18) * smoothstep(0.55, 0.92, cityLuma) * nightMask * cityNoise * 0.45 * uNightIntensity;
@@ -213,10 +221,10 @@ void main() {
   color += vec3(1.0, 0.97, 0.9) * glint * 2.1;
 
   // Very subtle cool rim from atmospheric scattering at grazing angles.
-  float fres = pow(1.0 - max(dot(geoN, V), 0.0), 3.2);
+  float fres = pow(clamp(1.0 - dot(geoN, V), 0.0, 1.0), 3.2);
   color += vec3(0.20, 0.42, 0.78) * fres * max(ndl + 0.25, 0.0) * 0.10;
 
-  gl_FragColor = vec4(color, 1.0);
+  gl_FragColor = astOutput(color, 1.0);
 }
 `;
 
@@ -226,12 +234,13 @@ void main() {
 export const atmosphereVertexShader = /* glsl */`
 #include <common>
 #include <logdepthbuf_pars_vertex>
+${SAFE_MATH}
 varying vec3 vNormalW;
 varying vec3 vPosW;
 void main() {
   vec4 worldPosition = modelMatrix * vec4(position, 1.0);
   vPosW = worldPosition.xyz;
-  vNormalW = normalize(mat3(modelMatrix) * normal);
+  vNormalW = astNormalize(mat3(modelMatrix) * normal);
   gl_Position = projectionMatrix * viewMatrix * worldPosition;
   #include <logdepthbuf_vertex>
 }
@@ -240,6 +249,7 @@ void main() {
 export const atmosphereFragmentShader = /* glsl */`
 #include <common>
 #include <logdepthbuf_pars_fragment>
+${SAFE_MATH}
 uniform vec3  uColor;
 uniform vec3  uSunDirection;
 uniform float uIntensity;
@@ -252,19 +262,19 @@ varying vec3 vPosW;
 
 void main() {
   #include <logdepthbuf_fragment>
-  vec3 N = normalize(vNormalW);
-  vec3 V = normalize(cameraPosition - vPosW);
-  vec3 L = normalize(uSunDirection);
+  vec3 N = astNormalize(vNormalW);
+  vec3 V = astNormalize(cameraPosition - vPosW);
+  vec3 L = astNormalize(uSunDirection);
 
-  float fresnel = pow(1.0 - max(dot(N, V), 0.0), uPower);
+  float fresnel = pow(clamp(1.0 - dot(N, V), 0.0, 1.0), uPower);
   float lit = smoothstep(-0.28, 0.34, dot(N, L));
-  float forward = pow(max(dot(-V, L), 0.0), 5.0) * uForwardScatter;
+  float forward = pow(clamp(dot(-V, L), 0.0, 1.0), 5.0) * uForwardScatter;
   // Thicker optical path at grazing angles on the sun-lit limb.
   float limb = smoothstep(0.0, 0.65, fresnel);
 
   vec3 color = uColor * (limb * lit * uIntensity + forward * lit * 0.45);
   float alpha = clamp(limb * uOpacity * lit + forward * 0.10, 0.0, 1.0);
-  gl_FragColor = vec4(color, alpha);
+  gl_FragColor = astOutput(color, alpha);
 }
 `;
 
@@ -274,6 +284,7 @@ void main() {
 export const sunVertexShader = /* glsl */`
 #include <common>
 #include <logdepthbuf_pars_vertex>
+${SAFE_MATH}
 varying vec2 vUv;
 varying vec3 vPosW;
 varying vec3 vNormalW;
@@ -281,7 +292,7 @@ void main() {
   vUv = uv;
   vec4 worldPosition = modelMatrix * vec4(position, 1.0);
   vPosW = worldPosition.xyz;
-  vNormalW = normalize(mat3(modelMatrix) * normal);
+  vNormalW = astNormalize(mat3(modelMatrix) * normal);
   gl_Position = projectionMatrix * viewMatrix * worldPosition;
   #include <logdepthbuf_vertex>
 }
@@ -290,6 +301,7 @@ void main() {
 export const sunFragmentShader = /* glsl */`
 #include <common>
 #include <logdepthbuf_pars_fragment>
+${SAFE_MATH}
 uniform sampler2D uMap;
 uniform float uTime;
 uniform float uIntensity;
@@ -300,8 +312,8 @@ ${NOISE_FULL}
 
 void main() {
   #include <logdepthbuf_fragment>
-  vec3 N = normalize(vNormalW);
-  vec3 V = normalize(cameraPosition - vPosW);
+  vec3 N = astNormalize(vNormalW);
+  vec3 V = astNormalize(cameraPosition - vPosW);
   float mu = clamp(dot(N, V), 0.0, 1.0);
 
   float t = uTime * 0.018;
@@ -327,26 +339,27 @@ void main() {
 
   vec3 color = mix(deep, orange, smoothstep(0.15, 0.65, supergranule));
   color = mix(color, gold, smoothstep(0.55, 0.95, supergranule));
-  color = mix(color, white, pow(1.0 - mu, 1.1) * 0.10 + pow(supergranule, 3.0) * 0.20);
+  color = mix(color, white, pow(max(1.0 - mu, 0.0), 1.1) * 0.10 + pow(max(supergranule, 0.0), 3.0) * 0.20);
   color = mix(color, deep * 0.55, spots * 0.55);
 
   // Limb darkening: the photosphere cools toward the solar limb.
-  float limb = pow(mu, 0.38);
+  float limb = pow(clamp(mu, 0.0, 1.0), 0.38);
   color *= mix(0.42, 1.12, limb);
 
   // Chromospheric hot rim just before the limb falls away.
-  float rim = pow(1.0 - mu, 14.0);
+  float rim = pow(max(1.0 - mu, 0.0), 14.0);
   color += vec3(1.0, 0.45, 0.10) * rim * 1.2;
 
   color *= mapColor * 0.45 + 0.72;
   color *= uIntensity;
-  gl_FragColor = vec4(color, 1.0);
+  gl_FragColor = astOutput(color, 1.0);
 }
 `;
 
 export const coronaVertexShader = /* glsl */`
 #include <common>
 #include <logdepthbuf_pars_vertex>
+${SAFE_MATH}
 varying vec2 vUv;
 void main() {
   vUv = uv;
@@ -358,6 +371,7 @@ void main() {
 export const coronaFragmentShader = /* glsl */`
 #include <common>
 #include <logdepthbuf_pars_fragment>
+${SAFE_MATH}
 uniform float uTime;
 uniform float uIntensity;
 uniform vec3 uColor;
@@ -378,7 +392,7 @@ void main() {
   float alpha = (rays * 0.36 + halo * 0.32) * edge;
   alpha *= smoothstep(0.28, 0.42, r);
   vec3 color = mix(uColor, vec3(1.0, 0.92, 0.72), exp(-r * 2.0));
-  gl_FragColor = vec4(color * uIntensity, alpha);
+  gl_FragColor = astOutput(color * uIntensity, alpha);
 }
 `;
 
@@ -388,6 +402,7 @@ void main() {
 export const ringVertexShader = /* glsl */`
 #include <common>
 #include <logdepthbuf_pars_vertex>
+${SAFE_MATH}
 attribute float aRadial;
 varying float vRadial;
 varying vec3 vPosW;
@@ -396,7 +411,7 @@ void main() {
   vRadial = aRadial;
   vec4 worldPosition = modelMatrix * vec4(position, 1.0);
   vPosW = worldPosition.xyz;
-  vNormalW = normalize(mat3(modelMatrix) * normal);
+  vNormalW = astNormalize(mat3(modelMatrix) * normal);
   gl_Position = projectionMatrix * viewMatrix * worldPosition;
   #include <logdepthbuf_vertex>
 }
@@ -405,6 +420,7 @@ void main() {
 export const ringFragmentShader = /* glsl */`
 #include <common>
 #include <logdepthbuf_pars_fragment>
+${SAFE_MATH}
 uniform sampler2D uRingMap;
 uniform vec3  uSunDirection;
 uniform vec3  uPlanetCenter;
@@ -423,9 +439,9 @@ void main() {
   float density = strip.a;
   if (density < 0.01) discard;
 
-  vec3 L = normalize(uSunDirection);
-  vec3 V = normalize(cameraPosition - vPosW);
-  vec3 N = normalize(vNormalW);
+  vec3 L = astNormalize(uSunDirection);
+  vec3 V = astNormalize(cameraPosition - vPosW);
+  vec3 N = astNormalize(vNormalW);
 
   // Analytic shadow cylinder: Saturn's sphere projected along the solar axis.
   vec3 rel = vPosW - uPlanetCenter;
@@ -437,14 +453,14 @@ void main() {
   float shadow = 1.0 - behind * penumbra * 0.94;
 
   // Ring particle forward-scattering toward the camera when back-lit.
-  float fwd = pow(max(dot(-V, L), 0.0), 3.0);
+  float fwd = pow(clamp(dot(-V, L), 0.0, 1.0), 3.0);
   float fine = 0.92 + 0.08 * sin(vRadial * 1900.0 + uTime * 0.02);
   vec3 color = (mapColor * 2.15 + uTint * 0.12) * (0.60 + 0.48 * density) * fine;
   color += uTint * fwd * 0.20;
   color *= shadow;
 
   float alpha = clamp(density * uOpacity * (0.72 + fwd * 0.22), 0.0, 1.0);
-  gl_FragColor = vec4(color, alpha);
+  gl_FragColor = astOutput(color, alpha);
 }
 `;
 
@@ -454,6 +470,7 @@ void main() {
 export const accretionVertexShader = /* glsl */`
 #include <common>
 #include <logdepthbuf_pars_vertex>
+${SAFE_MATH}
 attribute float aRadial;
 attribute float aAngle;
 varying float vRadial;
@@ -472,6 +489,7 @@ void main() {
 export const accretionFragmentShader = /* glsl */`
 #include <common>
 #include <logdepthbuf_pars_fragment>
+${SAFE_MATH}
 uniform float uTime;
 uniform float uIntensity;
 varying float vRadial;
@@ -481,11 +499,11 @@ ${SIMPLEX_3D}
 
 void main() {
   #include <logdepthbuf_fragment>
-  vec3 V = normalize(cameraPosition - vPosW);
+  vec3 V = astNormalize(cameraPosition - vPosW);
   float r = vRadial; // 0 = ISCO, 1 = outer edge
   // Keplerian shear plus a radial twist. Sampling noise on a spiral rather
   // than concentric circles avoids the engraved-record banding visible at 4K.
-  float spiral = vAngle + uTime * (0.24 / pow(0.25 + r, 1.5)) + r * 2.6;
+  float spiral = vAngle + uTime * (0.24 / pow(max(0.25 + r, 1e-4), 1.5)) + r * 2.6;
   vec2 q = vec2(cos(spiral), sin(spiral)) * (1.4 + r * 4.6);
   float shear = snoise(vec3(q * 1.25, uTime * 0.05));
   float fine = snoise(vec3(q * 3.6 + shear * 1.1, uTime * 0.11));
@@ -506,13 +524,14 @@ void main() {
   float edgeFade = smoothstep(0.0, 0.07, r) * smoothstep(1.0, 0.86, r);
   float alpha = clamp(edgeFade * (0.30 + filaments * 0.62), 0.0, 1.0);
   color = (color + hot * innerGlow) * uIntensity;
-  gl_FragColor = vec4(color, alpha);
+  gl_FragColor = astOutput(color, alpha);
 }
 `;
 
 export const photonRingVertexShader = /* glsl */`
 #include <common>
 #include <logdepthbuf_pars_vertex>
+${SAFE_MATH}
 varying vec2 vUv;
 void main() {
   vUv = uv;
@@ -524,6 +543,7 @@ void main() {
 export const photonRingFragmentShader = /* glsl */`
 #include <common>
 #include <logdepthbuf_pars_fragment>
+${SAFE_MATH}
 uniform float uTime;
 uniform float uIntensity;
 varying vec2 vUv;
@@ -535,9 +555,9 @@ void main() {
   float angle = atan(p.y, p.x);
 
   // Photon sphere: a razor-thin Einstein ring around the shadow.
-  float ring = exp(-pow((d - 0.62) / 0.012, 2.0));
-  float innerRing = exp(-pow((d - 0.535) / 0.007, 2.0)) * 0.35;
-  float lensGlow = exp(-pow((d - 0.60) / 0.10, 2.0)) * 0.20;
+  float ring = exp(-astSq((d - 0.62) / 0.012));
+  float innerRing = exp(-astSq((d - 0.535) / 0.007)) * 0.35;
+  float lensGlow = exp(-astSq((d - 0.60) / 0.10)) * 0.20;
 
   // Asymmetric Doppler boost and turbulent shimmer across the photon ring.
   float doppler = 0.58 + 0.42 * (0.5 + 0.5 * cos(angle - 1.1));
@@ -547,7 +567,7 @@ void main() {
   float intensity = (ring * 2.6 + innerRing + lensGlow + arcs) * doppler * shimmer;
   vec3 color = mix(vec3(1.0, 0.55, 0.16), vec3(1.0, 0.92, 0.72), ring);
   float alpha = clamp(intensity, 0.0, 1.0) * smoothstep(0.12, 0.3, d);
-  gl_FragColor = vec4(color * intensity * uIntensity, alpha);
+  gl_FragColor = astOutput(color * intensity * uIntensity, alpha);
 }
 `;
 
@@ -557,6 +577,7 @@ void main() {
 export const starVertexShader = /* glsl */`
 #include <common>
 #include <logdepthbuf_pars_vertex>
+${SAFE_MATH}
 attribute float aSize;
 attribute vec3 aColor;
 attribute float aTwinkle;
@@ -568,6 +589,7 @@ uniform float uFade;
 varying vec3 vColor;
 varying float vBright;
 varying float vChroma;
+varying float vNear;
 void main() {
   vColor = aColor;
   vec4 worldPosition = modelMatrix * vec4(position, 1.0);
@@ -579,8 +601,12 @@ void main() {
   // by a few thousandths of a magnitude, giving each star a living colour.
   vChroma = sin(phase * 0.63 + aTwinkle * 19.0);
   vBright = twinkle;
-  float size = aSize * uSizeScale * uPixelRatio * (240.0 / max(-mvPosition.z, 1.0));
-  gl_PointSize = clamp(size, 0.7, 34.0);
+  // Never let a near-camera star fill the frame: clamp the sprite and fade it
+  // out inside two world units, before additive overdraw can white out the view.
+  float dist = max(-mvPosition.z, 0.5);
+  vNear = astNearFade(dist);
+  float size = aSize * uSizeScale * uPixelRatio * (240.0 / dist);
+  gl_PointSize = clamp(size, 1.0, 24.0);
   #include <logdepthbuf_vertex>
 }
 `;
@@ -588,12 +614,14 @@ void main() {
 export const starFragmentShader = /* glsl */`
 #include <common>
 #include <logdepthbuf_pars_fragment>
+${SAFE_MATH}
 uniform float uFade;
 uniform float uOpacity;
 uniform float uSoftness;
 varying vec3 vColor;
 varying float vBright;
 varying float vChroma;
+varying float vNear;
 void main() {
   #include <logdepthbuf_fragment>
   vec2 d = gl_PointCoord - 0.5;
@@ -601,25 +629,28 @@ void main() {
   if (r > 1.0) discard;
   float core = exp(-r * r * (14.0 - uSoftness * 8.0));
   float halo = exp(-r * r * (2.6 - uSoftness)) * 0.22;
-  float alpha = clamp((core + halo) * uOpacity * uFade * 0.95, 0.0, 1.0);
+  float alpha = clamp((core + halo) * uOpacity * uFade * 0.95 * vNear, 0.0, 1.0);
   vec3 chroma = vec3(1.0 + vChroma * 0.11, 1.0 - vChroma * 0.05, 1.0 + vChroma * 0.08);
   vec3 color = vColor * chroma * (core * 1.35 + halo * 0.7) * vBright;
-  gl_FragColor = vec4(color, alpha);
+  gl_FragColor = astOutput(color, alpha);
 }
 `;
 
 export const starSpriteVertexShader = /* glsl */`
 #include <common>
 #include <logdepthbuf_pars_vertex>
+${SAFE_MATH}
 uniform float uScale;
 uniform float uPixelRatio;
 varying vec2 vUv;
+varying float vNear;
 void main() {
   vUv = uv;
   vec4 mv = modelViewMatrix * vec4(0.0, 0.0, 0.0, 1.0);
   // uScale is an angular tangent: keep named stars a constant angular size
   // so the local-neighbourhood chart stays legible at every zoom level.
-  float depth = max(-mv.z, 0.001);
+  float depth = clamp(-mv.z, 0.05, 1.0e7);
+  vNear = astNearFade(depth);
   mv.xy += position.xy * uScale * depth;
   gl_Position = projectionMatrix * mv;
   #include <logdepthbuf_vertex>
@@ -629,12 +660,14 @@ void main() {
 export const starSpriteFragmentShader = /* glsl */`
 #include <common>
 #include <logdepthbuf_pars_fragment>
+${SAFE_MATH}
 uniform vec3 uColor;
 uniform float uIntensity;
 uniform float uTime;
 uniform float uSeed;
 uniform float uRotate;
 varying vec2 vUv;
+varying float vNear;
 void main() {
   #include <logdepthbuf_fragment>
   vec2 p = vUv * 2.0 - 1.0;
@@ -649,12 +682,12 @@ void main() {
     float a = float(i) * 0.785398 + angle * 2.0;
     // 64 rather than 180: the older exponent produced a spike narrower than a
     // pixel, so the four beacons read as plain blobs on normal displays.
-    spikes += pow(abs(cos(a)), 64.0) * exp(-r * 3.0);
+    spikes += pow(clamp(abs(cos(a)), 0.0, 1.0), 64.0) * exp(-r * 3.0);
   }
   float twinkle = 0.92 + 0.08 * sin(uTime * 1.3 + uSeed);
   float alpha = clamp(core + glow + spikes * 0.42, 0.0, 1.0);
   vec3 color = uColor * (core + spikes * 0.55) + mix(uColor, vec3(1.0), 0.5) * glow;
-  gl_FragColor = vec4(color * uIntensity * twinkle, alpha);
+  gl_FragColor = astOutput(color * uIntensity * twinkle, alpha * vNear);
 }
 `;
 
@@ -664,6 +697,7 @@ void main() {
 export const nebulaVertexShader = /* glsl */`
 #include <common>
 #include <logdepthbuf_pars_vertex>
+${SAFE_MATH}
 varying vec2 vUv;
 varying vec3 vPosW;
 void main() {
@@ -678,6 +712,7 @@ void main() {
 export const nebulaFragmentShader = /* glsl */`
 #include <common>
 #include <logdepthbuf_pars_fragment>
+${SAFE_MATH}
 uniform float uTime;
 uniform float uSeed;
 uniform float uOpacity;
@@ -723,11 +758,11 @@ void main() {
   // in torn filaments instead of a clean round card edge.
   float wobble = n * 0.26 + (detail - 0.5) * 0.16;
   float core = smoothstep(0.60, 0.02, r + wobble);
-  float cloud = smoothstep(-0.05, 0.65, n + detail * 0.18) * pow(core, 1.5);
+  float cloud = smoothstep(-0.05, 0.65, n + detail * 0.18) * pow(max(core, 0.0), 1.5);
   cloud *= smoothstep(1.0, 0.46, r);
   if (cloud < 0.004) discard;
 
-  float ionization = pow(smoothstep(0.15, 0.95, detail + n * 0.5), 3.0);
+  float ionization = pow(clamp(smoothstep(0.15, 0.95, detail + n * 0.5), 0.0, 1.0), 3.0);
   vec3 color = mix(uColorA, uColorB, clamp(n * 0.9 + 0.5, 0.0, 1.0));
   color = mix(color, uColorC, ionization * 0.8);
   color *= 0.45 + detail * 0.85;
@@ -738,7 +773,7 @@ void main() {
   color += vec3(1.0, 0.83, 0.55) * knots * 2.2;
 
   float alpha = clamp(cloud * uOpacity, 0.0, 1.0);
-  gl_FragColor = vec4(color, alpha);
+  gl_FragColor = astOutput(color, alpha);
 }
 `;
 
@@ -748,6 +783,7 @@ void main() {
 export const prominenceVertexShader = /* glsl */`
 #include <common>
 #include <logdepthbuf_pars_vertex>
+${SAFE_MATH}
 varying vec2 vUv;
 varying vec3 vPosW;
 varying vec3 vNormalW;
@@ -755,7 +791,7 @@ void main() {
   vUv = uv;
   vec4 worldPosition = modelMatrix * vec4(position, 1.0);
   vPosW = worldPosition.xyz;
-  vNormalW = normalize(mat3(modelMatrix) * normal);
+  vNormalW = astNormalize(mat3(modelMatrix) * normal);
   gl_Position = projectionMatrix * viewMatrix * worldPosition;
   #include <logdepthbuf_vertex>
 }
@@ -764,6 +800,7 @@ void main() {
 export const prominenceFragmentShader = /* glsl */`
 #include <common>
 #include <logdepthbuf_pars_fragment>
+${SAFE_MATH}
 uniform float uTime;
 uniform float uSeed;
 uniform float uIntensity;
@@ -776,9 +813,9 @@ ${SIMPLEX_3D}
 
 void main() {
   #include <logdepthbuf_fragment>
-  vec3 V = normalize(cameraPosition - vPosW);
-  vec3 N = normalize(vNormalW);
-  float facing = pow(1.0 - abs(dot(N, V)), 1.35);
+  vec3 V = astNormalize(cameraPosition - vPosW);
+  vec3 N = astNormalize(vNormalW);
+  float facing = pow(clamp(1.0 - abs(dot(N, V)), 0.0, 1.0), 1.35);
   float flow = 0.58 + 0.42 * sin(vUv.x * 23.0 - uTime * 1.55 + uSeed * 7.0);
   float knots = smoothstep(-0.55, 0.75, snoise(vec3(vUv.x * 9.0 - uTime * 0.24, vUv.y * 4.0, uSeed)));
   float arcFade = smoothstep(0.0, 0.11, vUv.x) * smoothstep(1.0, 0.88, vUv.x);
@@ -786,7 +823,7 @@ void main() {
   vec3 color = mix(uColorA, uColorB, clamp(knots * 0.75 + facing * 0.35, 0.0, 1.0));
   float alpha = clamp(arcFade * (0.22 + flow * 0.42 + knots * 0.22) * rim * uIntensity, 0.0, 1.0);
   color *= 0.8 + flow * 0.7 + knots * 0.5;
-  gl_FragColor = vec4(color, alpha);
+  gl_FragColor = astOutput(color, alpha);
 }
 `;
 
@@ -796,6 +833,7 @@ void main() {
 export const solarWindVertexShader = /* glsl */`
 #include <common>
 #include <logdepthbuf_pars_vertex>
+${SAFE_MATH}
 attribute vec3 aDirection;
 attribute float aSeed;
 attribute float aSpeed;
@@ -809,9 +847,9 @@ varying float vAlpha;
 varying vec3 vColor;
 void main() {
   float life = fract(aSeed + uTime * aSpeed * 0.0125);
-  float eased = pow(life, 0.82);
+  float eased = pow(clamp(life, 0.0, 1.0), 0.82);
   float radius = mix(uMinRadius, uMaxRadius, eased);
-  vec3 dir = normalize(aDirection);
+  vec3 dir = astNormalize(aDirection);
   // Parker-spiral curl: angular deflection grows as the parcel travels out.
   float curl = (1.0 - life) * 1.35;
   float cs = cos(curl), sn = sin(curl);
@@ -821,10 +859,11 @@ void main() {
   gl_Position = projectionMatrix * mvPosition;
   float near = smoothstep(0.0, 0.07, life);
   float far = smoothstep(1.0, 0.80, life);
-  vAlpha = near * far * uOpacity * (0.42 + 0.58 * smoothstep(0.5, 0.0, life));
+  float dist = max(-mvPosition.z, 0.5);
+  vAlpha = near * far * uOpacity * (0.42 + 0.58 * smoothstep(0.5, 0.0, life)) * astNearFade(dist);
   vColor = mix(vec3(1.0, 0.70, 0.28), vec3(0.52, 0.84, 1.0), fract(aSeed * 7.31));
-  float size = aSize * uPixelRatio * (215.0 / max(-mvPosition.z, 1.0)) * (0.55 + life * 0.9);
-  gl_PointSize = clamp(size, 0.6, 18.0);
+  float size = aSize * uPixelRatio * (215.0 / dist) * (0.55 + life * 0.9);
+  gl_PointSize = clamp(size, 1.0, 24.0);
   #include <logdepthbuf_vertex>
 }
 `;
@@ -832,6 +871,7 @@ void main() {
 export const solarWindFragmentShader = /* glsl */`
 #include <common>
 #include <logdepthbuf_pars_fragment>
+${SAFE_MATH}
 varying float vAlpha;
 varying vec3 vColor;
 void main() {
@@ -841,7 +881,7 @@ void main() {
   if (r > 1.0) discard;
   float core = exp(-r * r * 11.0);
   float halo = exp(-r * r * 3.0) * 0.28;
-  gl_FragColor = vec4(vColor * (core * 1.6 + halo), clamp((core + halo) * vAlpha, 0.0, 1.0));
+  gl_FragColor = astOutput(vColor * (core * 1.6 + halo), (core + halo) * vAlpha);
 }
 `;
 
@@ -851,6 +891,7 @@ void main() {
 export const cometTailVertexShader = /* glsl */`
 #include <common>
 #include <logdepthbuf_pars_vertex>
+${SAFE_MATH}
 attribute float aSeed;
 attribute float aSpeed;
 attribute float aSpread;
@@ -864,7 +905,7 @@ varying float vAlpha;
 varying float vMix;
 void main() {
   float t = fract(aSeed + uTime * aSpeed);
-  float spread = uSpread * pow(t, 0.68);
+  float spread = uSpread * pow(clamp(t, 0.0, 1.0), 0.68);
   float angle = aSeed * 6.2831853 + t * 2.4 + uTime * 0.18;
   vec3 p = position;
   p.y += t * uLength;
@@ -874,9 +915,10 @@ void main() {
   vec4 mvPosition = viewMatrix * worldPosition;
   gl_Position = projectionMatrix * mvPosition;
   vMix = clamp(t * 0.8 + aSeed * 0.2, 0.0, 1.0);
-  vAlpha = smoothstep(0.0, 0.045, t) * smoothstep(1.0, 0.55, t) * (0.35 + 0.65 * fract(aSeed * 3.7));
-  float size = aSize * uPixelRatio * (150.0 / max(-mvPosition.z, 1.0)) * (0.4 + t * 0.8);
-  gl_PointSize = clamp(size, 0.5, 13.0);
+  float dist = max(-mvPosition.z, 0.5);
+  vAlpha = smoothstep(0.0, 0.045, t) * smoothstep(1.0, 0.55, t) * (0.35 + 0.65 * fract(aSeed * 3.7)) * astNearFade(dist);
+  float size = aSize * uPixelRatio * (150.0 / dist) * (0.4 + t * 0.8);
+  gl_PointSize = clamp(size, 1.0, 24.0);
   #include <logdepthbuf_vertex>
 }
 `;
@@ -884,6 +926,7 @@ void main() {
 export const cometTailFragmentShader = /* glsl */`
 #include <common>
 #include <logdepthbuf_pars_fragment>
+${SAFE_MATH}
 uniform vec3 uColorA;
 uniform vec3 uColorB;
 varying float vAlpha;
@@ -896,7 +939,7 @@ void main() {
   float core = exp(-r * r * 9.0);
   float halo = exp(-r * r * 2.4) * 0.22;
   vec3 color = mix(uColorA, uColorB, vMix);
-  gl_FragColor = vec4(color * (core + halo * 0.6), clamp((core + halo) * vAlpha, 0.0, 1.0));
+  gl_FragColor = astOutput(color * (core + halo * 0.6), (core + halo) * vAlpha);
 }
 `;
 
@@ -906,6 +949,7 @@ void main() {
 export const auroraVertexShader = /* glsl */`
 #include <common>
 #include <logdepthbuf_pars_vertex>
+${SAFE_MATH}
 varying vec2 vUv;
 varying vec3 vNormalW;
 varying vec3 vPosW;
@@ -913,7 +957,7 @@ void main() {
   vUv = uv;
   vec4 worldPosition = modelMatrix * vec4(position, 1.0);
   vPosW = worldPosition.xyz;
-  vNormalW = normalize(mat3(modelMatrix) * normal);
+  vNormalW = astNormalize(mat3(modelMatrix) * normal);
   gl_Position = projectionMatrix * viewMatrix * worldPosition;
   #include <logdepthbuf_vertex>
 }
@@ -922,6 +966,7 @@ void main() {
 export const auroraFragmentShader = /* glsl */`
 #include <common>
 #include <logdepthbuf_pars_fragment>
+${SAFE_MATH}
 uniform float uTime;
 uniform float uIntensity;
 uniform float uLatitude;
@@ -939,8 +984,8 @@ void main() {
   float n = fbm(vec3(cos(lon) * 3.2 + drift, sin(lon) * 3.2 - drift, latN * 6.0 + uTime * 0.05));
   float fine = ridged(vec3(cos(lon) * 9.0, sin(lon) * 9.0, latN * 13.0 + uTime * 0.22));
   float curtains = smoothstep(-0.30, 0.72, n + fine * 0.28 + 0.32 * sin(lon * 8.0 + uTime * 0.85));
-  float oval = exp(-pow((lat - 0.865) / 0.085, 2.0));
-  float inner = exp(-pow((lat - 0.735) / 0.11, 2.0)) * 0.42;
+  float oval = exp(-astSq((lat - 0.865) / 0.085));
+  float inner = exp(-astSq((lat - 0.735) / 0.11)) * 0.42;
   float alpha = clamp((oval + inner) * pole * curtains * uIntensity, 0.0, 1.0);
   vec3 green = vec3(0.22, 1.0, 0.58);
   vec3 teal = vec3(0.28, 0.86, 1.0);
@@ -948,8 +993,8 @@ void main() {
   vec3 color = mix(green, teal, smoothstep(0.72, 0.88, lat));
   color = mix(color, violet, smoothstep(0.90, 1.0, lat) * 0.8);
   color *= 0.75 + fine * 0.7;
-  color += vec3(0.55, 1.0, 0.72) * pow(curtains, 3.0) * 0.35;
-  gl_FragColor = vec4(color, alpha * 0.92);
+  color += vec3(0.55, 1.0, 0.72) * pow(clamp(curtains, 0.0, 1.0), 3.0) * 0.35;
+  gl_FragColor = astOutput(color, alpha * 0.92);
 }
 `;
 
@@ -959,6 +1004,7 @@ void main() {
 export const galaxyVertexShader = /* glsl */`
 #include <common>
 #include <logdepthbuf_pars_vertex>
+${SAFE_MATH}
 attribute float aSize;
 attribute vec3 aColor;
 attribute float aTwinkle;
@@ -971,6 +1017,7 @@ uniform float uSpin;
 varying vec3 vColor;
 varying float vBright;
 varying float vPulse;
+varying float vNear;
 void main() {
   vColor = aColor;
   float r = length(position.xz);
@@ -990,9 +1037,11 @@ void main() {
   vPulse = pulse;
   float twinkle = 1.0 + uTwinkleAmount * sin(uTime * (0.65 + aTwinkle * 2.0) + aTwinkle * 48.0);
   vBright = twinkle;
-  float size = aSize * uSizeScale * uPixelRatio * (250.0 / max(-mvPosition.z, 1.0));
+  float dist = max(-mvPosition.z, 0.5);
+  vNear = astNearFade(dist);
+  float size = aSize * uSizeScale * uPixelRatio * (250.0 / dist);
   size *= mix(1.0, 1.35 + 0.3 * sin(uTime * 1.25 + aTwinkle * 41.0), hii);
-  gl_PointSize = clamp(size, 0.7, 36.0);
+  gl_PointSize = clamp(size, 1.0, 24.0);
   #include <logdepthbuf_vertex>
 }
 `;
@@ -1000,11 +1049,13 @@ void main() {
 export const galaxyFragmentShader = /* glsl */`
 #include <common>
 #include <logdepthbuf_pars_fragment>
+${SAFE_MATH}
 uniform float uOpacity;
 uniform float uSoftness;
 varying vec3 vColor;
 varying float vBright;
 varying float vPulse;
+varying float vNear;
 void main() {
   #include <logdepthbuf_fragment>
   vec2 d = gl_PointCoord - 0.5;
@@ -1012,9 +1063,9 @@ void main() {
   if (r > 1.0) discard;
   float core = exp(-r * r * (13.0 - uSoftness * 7.0));
   float halo = exp(-r * r * 2.8) * 0.28;
-  float alpha = clamp((core + halo) * uOpacity * 0.92, 0.0, 1.0);
+  float alpha = clamp((core + halo) * uOpacity * 0.92 * vNear, 0.0, 1.0);
   vec3 color = vColor * (core * 1.5 + halo * 0.72) * vBright * vPulse;
-  gl_FragColor = vec4(color, alpha);
+  gl_FragColor = astOutput(color, alpha);
 }
 `;
 
@@ -1024,6 +1075,7 @@ void main() {
 export const jetVertexShader = /* glsl */`
 #include <common>
 #include <logdepthbuf_pars_vertex>
+${SAFE_MATH}
 varying vec2 vUv;
 varying float vRadial;
 uniform float uRadius;
@@ -1038,6 +1090,7 @@ void main() {
 export const jetFragmentShader = /* glsl */`
 #include <common>
 #include <logdepthbuf_pars_fragment>
+${SAFE_MATH}
 uniform float uTime;
 uniform float uIntensity;
 varying vec2 vUv;
@@ -1054,7 +1107,7 @@ void main() {
   float alpha = clamp(core * fade * (0.30 + streak * 0.52) * flicker * uIntensity, 0.0, 1.0);
   vec3 color = mix(vec3(0.45, 0.60, 1.0), vec3(1.0, 0.97, 0.90), core);
   color += vec3(0.58, 0.28, 0.95) * (1.0 - core) * 0.34;
-  gl_FragColor = vec4(color * (0.74 + streak * 0.86), alpha);
+  gl_FragColor = astOutput(color * (0.74 + streak * 0.86), alpha);
 }
 `;
 
@@ -1064,6 +1117,7 @@ void main() {
 export const cosmicDustVertexShader = /* glsl */`
 #include <common>
 #include <logdepthbuf_pars_vertex>
+${SAFE_MATH}
 attribute float aSize;
 attribute float aSeed;
 attribute vec3 aColor;
@@ -1079,9 +1133,10 @@ void main() {
   p.z += sin(uTime * 0.036 + aSeed * 17.0) * 1.5;
   vec4 mvPosition = modelViewMatrix * vec4(p, 1.0);
   gl_Position = projectionMatrix * mvPosition;
-  gl_PointSize = clamp(aSize * uPixelRatio * (105.0 / max(-mvPosition.z, 0.4)), 0.5, 9.0);
+  float dist = max(-mvPosition.z, 0.5);
+  gl_PointSize = clamp(aSize * uPixelRatio * (105.0 / dist), 1.0, 9.0);
   vColor = aColor;
-  vAlpha = uOpacity * (0.30 + 0.70 * abs(sin(uTime * 0.11 + aSeed * 44.0)));
+  vAlpha = uOpacity * (0.30 + 0.70 * abs(sin(uTime * 0.11 + aSeed * 44.0))) * astNearFade(dist);
   #include <logdepthbuf_vertex>
 }
 `;
@@ -1089,6 +1144,7 @@ void main() {
 export const cosmicDustFragmentShader = /* glsl */`
 #include <common>
 #include <logdepthbuf_pars_fragment>
+${SAFE_MATH}
 varying vec3 vColor;
 varying float vAlpha;
 void main() {
@@ -1097,7 +1153,7 @@ void main() {
   float r = length(d) * 2.0;
   if (r > 1.0) discard;
   float glow = exp(-r * r * 5.5);
-  gl_FragColor = vec4(vColor * glow, glow * vAlpha);
+  gl_FragColor = astOutput(vColor * glow, glow * vAlpha);
 }
 `;
 
@@ -1107,6 +1163,7 @@ void main() {
 export const webVertexShader = /* glsl */`
 #include <common>
 #include <logdepthbuf_pars_vertex>
+${SAFE_MATH}
 attribute vec3 aColor;
 attribute float aFlow;
 attribute float aPhase;
@@ -1130,6 +1187,7 @@ void main() {
 export const webFragmentShader = /* glsl */`
 #include <common>
 #include <logdepthbuf_pars_fragment>
+${SAFE_MATH}
 uniform float uOpacity;
 varying vec3 vColor;
 varying float vGlow;
@@ -1137,7 +1195,7 @@ void main() {
   #include <logdepthbuf_fragment>
   vec3 color = vColor * vGlow;
   float alpha = clamp(0.16 + vGlow * 0.42, 0.0, 1.0) * uOpacity;
-  gl_FragColor = vec4(color, alpha);
+  gl_FragColor = astOutput(color, alpha);
 }
 `;
 
