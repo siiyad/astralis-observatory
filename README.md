@@ -12,7 +12,7 @@ A living, real-time 3D observatory that spans the Solar System, the stellar neig
 
 ## Run locally
 
-Requires Node.js 18.17 or newer. There are no npm dependencies.
+Requires Node.js 22.x. There are no npm dependencies.
 
 ```powershell
 npm run dev
@@ -31,6 +31,8 @@ With neither key present, AI requests return a clean offline notice instead of f
 ## Deploy to Vercel
 
 Import the repository into Vercel. Vercel serves the frontend statically from its CDN and deploys `api/live-space.js` as a serverless function with a 30-second budget. `scripts/dev-server.js` is local-only and is never used as a deployment entrypoint. Add `GEMINI_API_KEY`, `NVIDIA_API_KEY` and optionally `NVIDIA_MODEL` in **Project → Settings → Environment Variables**, then redeploy.
+
+If the project was imported before this layout change, open **Settings → Build & Development Settings**, set **Framework Preset** to **Other**, leave **Build Command** and **Output Directory** empty, clear any **Start Command** override, and redeploy. The root `server.js` no longer exists, so a stale start command is the usual cause of a 500 `FUNCTION_INVOCATION_FAILED` on the deployment URL.
 
 The handler exposes:
 
